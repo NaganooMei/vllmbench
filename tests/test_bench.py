@@ -42,6 +42,7 @@ class WorkflowTest(unittest.TestCase):
         self.load_observations = 0
         self.fail_measurement = False
         self.metrics_unavailable = False
+        self.prefill_health_paths = set()
         self.reset_failures = 0
         self.reset_response = None
         owner = self
@@ -49,6 +50,9 @@ class WorkflowTest(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path == "/health":
+                    body = b"healthy"
+                elif self.path in owner.prefill_health_paths:
+                    owner.events.append(("health", self.path))
                     body = b"healthy"
                 elif self.path == "/metrics":
                     owner.events.append(("snapshot", owner.queries))
@@ -1135,6 +1139,141 @@ class WorkflowTest(unittest.TestCase):
             self.assertNotIn("external_hit_rate", row)
             self.assertIn("hit counters unavailable", row["metrics_status"])
             self.assertTrue(Path(row["bench_result_path"]).exists())
+
+    def test_prefill_metrics_are_combined_by_token_count(self):
+        urls = ["http://prefill:7100/metrics", "http://prefill:7101/metrics"]
+        self.config["metrics"]["urls"] = urls
+        self.save_config()
+
+        def fetch(url, timeout):
+            rank = urls.index(url)
+            queries = self.queries * (1 if rank == 0 else 3)
+            hbm_hits = queries // 2 if rank == 0 else 0
+            labels = '{model_name="test",engine="0"}'
+            return "\n".join([
+                f"vllm:prefix_cache_queries_total{labels} {queries}",
+                f"vllm:prefix_cache_hits_total{labels} {hbm_hits}",
+                f"vllm:external_prefix_cache_hits_total{labels} {queries // 5}",
+            ])
+
+        with mock.patch.object(collector, "fetch_metrics", side_effect=fetch) as fetch_mock:
+            self.run_mode("hbm-no-cache")
+            self.assertCountEqual(
+                [call.args[0] for call in fetch_mock.call_args_list], urls * 4
+            )
+
+        rows = [
+            json.loads(path.read_text())
+            for path in (self.root / "results").rglob("case_result.json")
+        ]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row["metrics_status"], "hit counters")
+            self.assertEqual(row["hbm_hit_rate"], 0.125)
+            self.assertEqual(row["external_hit_rate"], 0.2)
+        for event, command in self.events:
+            self.assertEqual(event, "measure")
+            self.assertEqual(
+                command[command.index("--base-url") + 1], self.config["base_url"]
+            )
+
+    def test_prefill_health_checks_keep_measurement_on_proxy(self):
+        origin = self.config["base_url"]
+        paths = ["/prefill0/health", "/prefill1/health"]
+        self.prefill_health_paths.update(paths)
+        self.config["base_url"] = origin + "/proxy"
+        self.config["health_urls"] = [origin + path for path in paths]
+        self.config["metrics"]["url"] = origin + "/metrics"
+        self.save_config()
+
+        self.run_mode("hbm-no-cache", "--dry-run")
+        self.assertEqual(self.events, [])
+        self.run_mode("hbm-no-cache")
+        self.assertEqual(self.events[:2], [("health", path) for path in paths])
+        commands = [command for kind, command in self.events if kind == "measure"]
+        self.assertEqual(len(commands), 2)
+        for command in commands:
+            self.assertEqual(command[command.index("--base-url") + 1], origin + "/proxy")
+
+    def test_failed_prefill_health_check_stops_before_measurement(self):
+        origin = self.config["base_url"]
+        unavailable = origin + "/prefill1/health"
+        self.config["health_urls"] = [origin + "/health", unavailable]
+        self.save_config()
+
+        self.run_mode("hbm-no-cache", expected=1)
+        self.assertEqual(self.events, [])
+        manifest = self.manifests("hbm-no-cache")[0]
+        self.assertEqual(manifest["status"], "failed")
+        self.assertIn(unavailable, manifest["error"])
+
+    def test_hbm_seeds_each_prefill_endpoint_and_measures_once_via_proxy(self):
+        self.config["seed_base_urls"] = ["http://p0:8000/", "http://p2:8000"]
+        self.config["dp"] = 1
+        self.enable_load_warmup()
+
+        self.run_mode("hbm", "--dry-run")
+        self.assertEqual(self.events, [])
+        self.run_mode("hbm")
+
+        workloads = [event for event in self.events if event[0] != "snapshot"]
+        self.assertEqual(
+            [kind for kind, _ in workloads],
+            ["seed", "seed", "warmup_load"] * 2 + ["seed", "seed", "measure"] * 2,
+        )
+        flags = (
+            "--base-url",
+            "--seed",
+            "--num-prompts",
+            "--max-concurrency",
+            "--random-input-len",
+            "--random-output-len",
+            "--result-filename",
+        )
+        for index in range(0, len(workloads), 3):
+            first, second, final = [
+                {flag: cmd[cmd.index(flag) + 1] for flag in flags}
+                for _, cmd in workloads[index : index + 3]
+            ]
+            self.assertEqual(
+                [first["--base-url"], second["--base-url"], final["--base-url"]],
+                ["http://p0:8000", "http://p2:8000", self.config["base_url"]],
+            )
+            self.assertEqual(first["--result-filename"], "seed_endpoint0.json")
+            self.assertEqual(second["--result-filename"], "seed_endpoint1.json")
+            for flag in ("--seed", "--num-prompts", "--max-concurrency"):
+                self.assertEqual(first[flag], second[flag])
+                self.assertEqual(first[flag], final[flag])
+            self.assertEqual(first["--random-input-len"], second["--random-input-len"])
+            self.assertEqual(first["--random-output-len"], "1")
+            self.assertEqual(second["--random-output-len"], "1")
+            for _, command in workloads[index : index + 2]:
+                self.assertNotIn("--header", command)
+
+    def test_posix_explicit_seed_endpoints_are_used_to_match_seed_records(self):
+        urls = ["http://p0:8000", "http://p2:8000"]
+        self.config["seed_base_urls"] = urls
+        self.save_config()
+
+        self.run_mode("posix-seed")
+        self.assertEqual([kind for kind, _ in self.events], ["seed"] * 4)
+        self.assertEqual(
+            [command[command.index("--base-url") + 1] for _, command in self.events],
+            urls * 2,
+        )
+        self.events.clear()
+        self.run_mode("posix-run")
+        self.assertEqual([kind for kind, _ in self.events].count("measure"), 2)
+        self.assertNotIn("seed", [kind for kind, _ in self.events])
+
+        self.config["seed_base_urls"] = urls[:1]
+        self.save_config()
+        seed_run = self.manifests("posix-seed")[0]["run_id"]
+        self.events.clear()
+        self.run_mode(
+            "posix-run", "--run", str(self.root / "results" / seed_run), expected=1
+        )
+        self.assertEqual(self.events, [])
 
     def test_default_hit_counter_failure_after_bench_preserves_success(self):
         from metrics_capture import MetricsCapture

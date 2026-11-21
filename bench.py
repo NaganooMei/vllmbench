@@ -49,6 +49,23 @@ def positive_integer(value, name: str, minimum: int = 1) -> int:
     return value
 
 
+def validate_http_urls(urls, name: str, *, base_urls: bool = False) -> list[str]:
+    if not isinstance(urls, list) or not urls:
+        raise ValueError(f"{name} must be a non-empty list of HTTP(S) URLs")
+    normalized = []
+    for url in urls:
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            raise ValueError(f"{name} must contain HTTP(S) URLs")
+        if not urllib.parse.urlsplit(url).hostname:
+            raise ValueError(f"Missing hostname in {name}: {url}")
+        if base_urls and ("?" in url or "#" in url):
+            raise ValueError(f"{name} base URLs cannot have a query or fragment: {url}")
+        normalized.append(url.rstrip("/") if base_urls else url)
+    if len(set(normalized)) != len(normalized):
+        raise ValueError(f"{name} must not contain duplicates")
+    return normalized
+
+
 def normalize_case(case: dict, label: str, block: int, mode: str = "") -> None:
     if not isinstance(case, dict):
         raise ValueError(f"{label} must be a JSON object")
@@ -107,6 +124,14 @@ def load_config(path: Path, args) -> dict:
     config["base_url"] = config["base_url"].rstrip("/")
     if not config["base_url"].startswith(("http://", "https://")):
         raise ValueError("base_url must be an HTTP or HTTPS URL")
+    if "seed_base_urls" in config:
+        config["seed_base_urls"] = validate_http_urls(
+            config["seed_base_urls"], "seed_base_urls", base_urls=True
+        )
+    if "health_urls" in config:
+        validate_http_urls(config["health_urls"], "health_urls")
+    else:
+        config["health_urls"] = [config["base_url"] + "/health"]
     config["dp"] = positive_integer(config.get("dp", 1), "dp")
     routing = config.setdefault("routing", {"mode": "auto"})
     if args.dp_rank is not None:
@@ -162,7 +187,12 @@ def load_config(path: Path, args) -> dict:
     metrics.setdefault("enabled", False)
     if args.collect_metrics is not None:
         metrics["enabled"] = args.collect_metrics
-    metrics.setdefault("url", config["base_url"] + "/metrics")
+    if "urls" in metrics:
+        if "url" in metrics:
+            raise ValueError("Configure only one of metrics.url and metrics.urls")
+        validate_http_urls(metrics["urls"], "metrics.urls")
+    else:
+        metrics.setdefault("url", config["base_url"] + "/metrics")
     metrics.setdefault("settle_seconds", 1.0)
     metrics.setdefault("timeout_seconds", 10.0)
     if not isinstance(metrics["enabled"], bool):
@@ -217,6 +247,8 @@ def fingerprint(config: dict) -> str:
             "cases",
         )
     }
+    if "seed_base_urls" in config:
+        request_config["seed_base_urls"] = config["seed_base_urls"]
     return hashlib.sha256(
         json.dumps(request_config, sort_keys=True).encode()
     ).hexdigest()[:16]
@@ -426,6 +458,8 @@ class BenchCLI:
         concurrency: int,
         rank: int | None,
         prefix_source_count: int | None = None,
+        *,
+        base_url: str | None = None,
     ) -> dict:
         result_path = directory / f"{label}.json"
         command = [
@@ -437,7 +471,7 @@ class BenchCLI:
             "--served-model-name",
             self.config["served_model"],
             "--base-url",
-            self.config["base_url"],
+            self.config["base_url"] if base_url is None else base_url,
             "--seed",
             str(case["seed"]),
             "--dataset-name",
@@ -606,10 +640,20 @@ class Experiment:
     def seed_case(self, case: dict, directory: Path) -> None:
         if case["seed_tokens"] == 0:
             return
-        ranks = self.ranks()
-        if self.mode in ("posix-seed", "posix-reset"):
-            # All DP ranks reuse the same backend files and KV key namespace.
-            ranks = ranks[:1] if self.config["routing"]["mode"] == "fixed" else [None]
+        seed_urls = self.config.get("seed_base_urls")
+        if seed_urls:
+            targets = [
+                (f"seed_endpoint{i}", None, url) for i, url in enumerate(seed_urls)
+            ]
+        else:
+            ranks = self.ranks()
+            if self.mode in ("posix-seed", "posix-reset"):
+                # All DP ranks reuse the same backend files and KV key namespace.
+                ranks = ranks[:1] if self.config["routing"]["mode"] == "fixed" else [None]
+            targets = [
+                ("seed_auto" if rank is None else f"seed_dp{rank}", rank, None)
+                for rank in ranks
+            ]
         shared = self.mode in SHARED_HBM_MODES
         # V4's seed_tokens already includes the 32-token MTP tail.
         # A prefix-only request keeps its total length exactly seed_tokens.
@@ -619,8 +663,8 @@ class Experiment:
             else case["seed_tokens"]
         )
 
-        def seed_rank(rank: int | None) -> None:
-            label = "seed_auto" if rank is None else f"seed_dp{rank}"
+        def seed_target(target: tuple[str, int | None, str | None]) -> None:
+            label, rank, base_url = target
             result = self.cli.run(
                 {**case, "num_requests": 1} if shared else case,
                 directory,
@@ -631,26 +675,26 @@ class Experiment:
                 1 if shared else case["concurrency"],
                 rank,
                 prefix_source_count=case["num_requests"] if shared else None,
+                base_url=base_url,
             )
             if result.get("validation_errors"):
-                target = "auto LB" if rank is None else f"DP{rank}"
+                destination = base_url or ("auto LB" if rank is None else f"DP{rank}")
                 raise RuntimeError(
-                    f"Pre-seeding failed for {case['name']} {target}: {result['validation_errors']}"
+                    f"Pre-seeding failed for {case['name']} {destination}: {result['validation_errors']}"
                 )
 
         if (
             self.mode in PARALLEL_SEED_MODES
-            and len(ranks) > 1
+            and len(targets) > 1
             and not self.args.dry_run
         ):
-            print(f"Pre-seeding concurrently on DPs {ranks}", flush=True)
-            # Each worker passes an explicit rank to BenchCLI.run, which adds
-            # X-data-parallel-rank. Join all workers before settling/measuring.
-            with ThreadPoolExecutor(max_workers=len(ranks)) as pool:
-                list(pool.map(seed_rank, ranks))
+            labels = ", ".join(label for label, _, _ in targets)
+            print(f"Pre-seeding concurrently: {labels}", flush=True)
+            with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+                list(pool.map(seed_target, targets))
         else:
-            for rank in ranks:
-                seed_rank(rank)
+            for target in targets:
+                seed_target(target)
         if not self.args.dry_run:
             time.sleep(
                 max(
@@ -765,7 +809,7 @@ class Experiment:
                 row["status"] = "complete" if not row["validation_errors"] else "failed"
         finally:
             if not self.args.dry_run:
-                if capture is not None and hasattr(capture, "before_text"):
+                if capture is not None and hasattr(capture, "before_all"):
                     try:
                         row.update(
                             capture.finish(
@@ -799,7 +843,11 @@ class Experiment:
         self.save()
         try:
             if not self.args.dry_run:
-                http_request(self.config["base_url"] + "/health")
+                for url in self.config["health_urls"]:
+                    try:
+                        http_request(url)
+                    except OSError as error:
+                        raise RuntimeError(f"Health check failed for {url}: {error}") from error
             self.run_ucm_warmup()
             for case in self.cases:
                 directory = self.directory / case["name"]

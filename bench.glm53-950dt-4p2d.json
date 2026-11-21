@@ -1,0 +1,22 @@
+{
+  "base_url": "http://<PROXY_IP>:18000",
+  "model": "/models/GLM-5.3-w4a4c8-mxfp4",
+  "served_model": "glm",
+  "dp": 1,
+  "routing": {"mode": "auto"},
+  "seed_base_urls": ["http://<P0_IP>:8000", "http://<P2_IP>:8000"],
+  "health_urls": [
+    "http://<PROXY_IP>:18000/healthcheck",
+    "http://<P0_IP>:8000/health",
+    "http://<P2_IP>:8000/health"
+  ],
+  "metrics": {
+    "enabled": false,
+    "urls": ["http://<P0_IP>:8000/metrics", "http://<P2_IP>:8000/metrics"]
+  },
+  "results_dir": "results/glm53-950dt-4p2d",
+  "cases": [
+    {"input_len": 65536, "output_len": 512, "hit_rate": 0.9, "num_requests": 256, "concurrency": 128},
+    {"input_len": 131072, "output_len": 512, "hit_rate": 0.9, "num_requests": 128, "concurrency": 64}
+  ]
+}

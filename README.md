@@ -33,13 +33,15 @@ python bench.py hbm-no-cache bench.json
 | `posix-run` | 从预埋记录读取 seed | 正式组使用 case 请求数和并发 | 重启后先执行加载预热 |
 | `posix-reset` | 完整集合只发送一次，内部 LB 分配 | case 完整请求数和并发 | `reset_external=true`，清 HBM 和 UCM Cache |
 
-例如 DP4、40 请求、40 并发，`cache` 会同时向四个 DP 各发一组 40 条预埋请求；`posix-seed` 和 `posix-reset` 总共只预埋 40 条。正式组总共使用配置的 40 请求、40 并发。定向预埋通过 `X-data-parallel-rank` 指定 DP，`--dp-rank` 可将流程固定到一个 DP。
+默认按上表路由。例如 DP4、40 请求、40 并发，`cache` 会同时向四个 DP 各发一组 40 条预埋请求，`posix-seed` 和 `posix-reset` 总共只预埋 40 条。正式组总共使用配置的 40 请求、40 并发。`--dp-rank` 可通过 `X-data-parallel-rank` 将流程固定到一个 DP。独立 Prefill 实例可配置 [PD 分离定向预埋](#pd-分离定向预埋)。
 
 ## 配置
 
 修改仓库中的 `bench.json`，填写服务地址、模型、DP 数以及全部 case。每个 case 提供 `input_len`、`output_len`、`hit_rate`、`concurrency`、`num_requests`，长度单位均为 token，命中率范围为 0～1。`concurrency` 和 `num_requests` 均按整个客户端测量批次计算。
 
 示例模型路径默认为 `/models/xxx`，运行时替换为实际模型目录。
+
+健康检查默认访问 `base_url + "/health"`。P/D 分离时，可在顶层用 `health_urls` 列出 Prefill 实例的 `/health` 地址，例如 `"health_urls": ["http://<P_IP>:7100/health", "http://<P_IP>:7101/health"]`。把实际使用的 Prefill 端口全部列上。所有地址通过后才开始预热或压测。
 
 每次执行默认生成随机 seed，每个 case 和预热组各用独立 seed。同一组预埋与正式测量复用 seed，随机长度波动固定为 0。普通模式两阶段使用相同请求数，公共前缀模式按正式组的请求数生成样本后取第一条预埋，保持公共前缀一致。配置中的整数 `seed` 可用于复现实验，默认也可显式写为 `"random"`。
 
@@ -64,6 +66,40 @@ UCM 预埋直接把 `--random-input-len` 设为目标命中长度，正式测量
 ```
 
 `block_tokens` 是可选的预埋长度对齐参数，默认值为 1。普通命中模式按它向下取整，服务端继续使用实际 KV block 粒度。`v4hbm` 和 `hbm-shared-v4` 固定使用 4096 对齐加 32 的规则。100% 目标会为尾部重算预留空间，实际比例由正式轮次指标给出。模型的最大上下文需要容纳输入加输出。
+
+### PD 分离定向预埋
+
+GLM‑5.3 950DT 六机 4P2D 已有 [压测配置](bench.glm53-950dt-4p2d.json)，预置 64K / 并发 128 / 256 条和 128K / 并发 64 / 128 条两个 case，两组均输出 512 token，目标前缀复用率为 90%。填写现场的 proxy 地址与端口、P0/P2 地址和本地模型路径。
+
+两套 Prefill 各为 DP1、PP2，P0 和 P2 各提供一个 HTTP 入口。`seed_base_urls` 决定预埋覆盖范围，`dp: 1` 在此配置中让加载预热走 proxy 一轮。`metrics.enabled: false` 仅关闭详细导出，正式测量仍读取两个 `metrics.urls`，按 token 计数汇总 HBM 与 UCM 命中率。
+
+也可以在现有 `bench.json` 中配置这些字段。
+
+```json
+{
+  "base_url": "http://<PROXY_IP>:8000",
+  "seed_base_urls": ["http://<P0_IP>:8000", "http://<P2_IP>:8000"],
+  "health_urls": ["http://<P0_IP>:8000/health", "http://<P2_IP>:8000/health"],
+  "metrics": {"enabled": false, "urls": ["http://<P0_IP>:8000/metrics", "http://<P2_IP>:8000/metrics"]},
+  "dp": 1,
+  "routing": {"mode": "auto"}
+}
+```
+
+`seed_base_urls` 中的每个地址都收到同一份预埋请求集，公共前缀模式在每个地址各发一条。正式 case 和预热组的预埋都使用这份地址列表，按模式沿用串行或并行规则。预埋请求省略 DP rank header，日志保存在各组的 `seed_endpoint0.*`、`seed_endpoint1.*` 等文件中。地址填服务根路径，支持直连 Prefill API 或只注册了单个 Prefill 的 proxy。
+
+加载预热和正式测量走 `base_url`，正式请求总数仍取 case 的 `num_requests`。省略 `seed_base_urls` 时沿用 DP rank 预埋规则。`posix-seed` 显式配置多个地址时会在每个地址写入一份，使用 `posix-run` 时保留相同的地址列表以匹配预埋记录。`cache` 和 `posix-reset` 仍要求 `base_url` 的 reset 接口返回有效的 JSON 成功确认。
+
+使用六机配置测 UCM Posix 时，可先预览定向预埋，再运行两阶段流程。
+
+```bash
+python bench.py posix-seed bench.glm53-950dt-4p2d.json --dry-run
+python bench.py posix-seed bench.glm53-950dt-4p2d.json
+# 等待写入完成，保留 Posix 数据并重启服务后执行正式测量。
+python bench.py posix-run bench.glm53-950dt-4p2d.json
+```
+
+测 Host Cache 时使用 `python bench.py cache bench.glm53-950dt-4p2d.json`。官方示例 proxy 的 reset 返回空的 HTTP 200，使用 `cache` 前需让该接口返回后端 reset 的 JSON 成功确认。
 
 ## HBM 命中
 
@@ -229,6 +265,8 @@ HBM、Cache 和 Posix 命中测试都在全部正式 case 之前增加独立预�
 
 默认就会在每个正式 case 前后各读取一次 `/metrics`，用计数器增量计算 HBM 和 external 实际命中率，打印到终端并写入汇总 CSV、Excel。不需要添加 `--collect-metrics`，也不导出详细快照或耗时分布。该默认读取失败时显示 `n/a` 和原因，性能测试继续执行。
 
+P/D 分离时，`base_url` 填 proxy。用 `metrics.url` 指定单个 Prefill 的 `/metrics`，或用 `metrics.urls` 列出 proxy 会访问的所有 Prefill 实例。两种字段任选一种。双机 DP8 示例的 Prefill 端口为 `7100` 到 `7107`。脚本分别采集各实例的计数，先求命中和查询 token 的总增量，再计算命中率。Decode 的 external 命中计数可能包含 P 到 D 的 KV 传输，统计 Prefill 命中时只填 P 的地址。
+
 实际命中率需要服务开放 `/metrics` 并提供对应的 vLLM prefix cache 计数。添加 `--collect-metrics` 才启用详细快照和报表导出；UCM 的分层统计和耗时分布需要服务端启用相应的 UCM metrics。
 
 ```bash
@@ -290,7 +328,7 @@ python bench.py report results/
 
 | 文件或阶段 | 输出长度 |
 | --- | --- |
-| `seed_dp*.json`、`seed_auto.json` | 固定 1 token |
+| `seed_dp*.json`、`seed_auto.json`、`seed_endpoint*.json` | 固定 1 token |
 | `warmup_*/warmup_load_dp*.json` | 默认 1 token，使用预热配置 |
 | 正式 case 下的 `measure.json` | 使用该 case 的 `output_len` |
 
