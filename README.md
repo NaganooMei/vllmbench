@@ -1,6 +1,6 @@
 # vllmbench
 
-单机 8 × 950DT 的 DeepSeek-V4.1-Flash 离线 Prefill 对比见 [offline_prefill](offline_prefill/README.md)。该入口直接调用 vLLM 引擎，无需启动 HTTP 服务。
+单机 8 × 950DT 的 DeepSeek-V4.1-Flash 离线 Prefill 和 Decode 对比见 [offline_prefill](offline_prefill/README.md)。该入口直接调用 vLLM 引擎，无需启动 HTTP 服务。
 
 通过 `vllm bench serve` 对比 HBM prefix cache、UCM Host Cache 和 UCM Posix 命中性能。Python 主程序及表格导出使用标准库，运行环境需要已有的 vLLM CLI，Python 版本要求 3.10 或更新。
 

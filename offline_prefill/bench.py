@@ -1,4 +1,4 @@
-"""Single-node DeepSeek-V4.1-Flash prefill sweep on eight 950DTs.
+"""Single-node DeepSeek-V4.1-Flash prefill and decode sweeps on eight 950DTs.
 
 The parent only needs Python. Import vLLM in spawned ranks after configuring
 offline DP. Each sweep point runs in a fresh set of processes.
@@ -28,6 +28,10 @@ PREFIX = CONTEXT - SUFFIX
 POINTS = (2048, 4096, 8192, 16384, 32768)
 WARMUP, MEASURE, PROFILE = 5, 10, 2
 METRIC = "prefill_tokens_per_s_per_gpu"
+DECODE_BATCHES = (8, 16, 32, 64, 128, 256)
+DECODE_WARMUP = 50 + 60  # Two untimed loops in DeepInfer benchmark.py:511-519.
+DECODE_MEASURE = 60
+DECODE_METRIC = "decode_actual_tokens_per_s_per_npu"
 
 
 def plan(budget):
@@ -84,10 +88,8 @@ def make_inputs(llm, seed, count):
     return prefix, ([token] + rng.choices(vocab, k=SUFFIX - 1) for token in first)
 
 
-def run_batch(engine, point, params, prefix, suffixes):
-    """No HTTP, background queue or timed tokenization. Observe actual scheduling."""
-    scheduler = engine.engine_core.engine_core.scheduler
-    engine.add_request("prime", {"type": "token", "prompt_token_ids": prefix}, params)
+def prepare_batch(engine, point, prime_params, params, prefix, suffixes):
+    engine.add_request("prime", {"type": "token", "prompt_token_ids": prefix}, prime_params)
     primed = 0
     while engine.has_unfinished_requests():
         primed += sum(out.finished for out in engine.step())
@@ -100,6 +102,13 @@ def run_batch(engine, point, params, prefix, suffixes):
         pending.add(name)
     require(len(pending) == point["batch_num_requests"], "Wrong number of requests")
     gc.collect()
+    return pending
+
+
+def run_batch(engine, point, params, prefix, suffixes):
+    """No HTTP, background queue or timed tokenization. Observe actual scheduling."""
+    scheduler = engine.engine_core.engine_core.scheduler
+    pending = prepare_batch(engine, point, params, params, prefix, suffixes)
     # RequestOutput alone cannot distinguish the two 2K steps of a 4K suffix.
     # Observe the unmodified scheduler result on this instance only. Async
     # outputs may arrive later, so keep completion and submission separate.
@@ -172,15 +181,143 @@ def run_batch(engine, point, params, prefix, suffixes):
     }
 
 
-def engine_options(args, point):
+def decode_plan(batch, budget, nextn, acceptance):
+    # When the scheduler mixes new prompts with running decodes, early
+    # requests can emit tokens before the last request finishes prefill.
+    width = nextn + 1
+    available = budget - batch * width
+    require(available > 0, "Increase MNBT to fit the decode batch")
+    startup = math.ceil(batch * SUFFIX / available) + 16
     return {
+        "prefill_batch_size": budget,
+        "batch_num_requests": batch,
+        "decode_num_requests": batch,
+        "nextn": nextn,
+        "assumed_acceptance": acceptance,
+        "max_tokens": (startup + DECODE_WARMUP + DECODE_MEASURE + 8) * width,
+    }
+
+
+def summarize_decode(point, samples):
+    """Keep actual emitted tokens separate from DeepInfer's fixed-acceptance plot."""
+    require(len(samples) == DECODE_MEASURE + 1, "Incomplete decode window")
+    batch = point["decode_num_requests"]
+    tau = 1 + point["nextn"] * point["assumed_acceptance"]
+    intervals = [b[0] - a[0] for a, b in itertools.pairwise(samples)]
+    require(all(dt > 0 for dt in intervals), "Non-monotonic decode timestamps")
+    seconds = sum(intervals)
+    tokens = sum(n for _, n in samples[1:])
+    sps = len(intervals) / seconds
+    return {
+        "decode_window_steps": len(intervals),
+        "decode_window_seconds": seconds,
+        "decode_window_tokens": tokens,
+        "decode_step_ms": 1000 / sps,
+        "decode_max_step_ms": max(intervals) * 1000,
+        "decode_avg_sps": sps,
+        "decode_actual_tokens_per_request_step": tokens / batch / len(intervals),
+        "decode_actual_tokens_per_s_per_user": tokens / seconds / batch,
+        DECODE_METRIC: tokens / seconds,
+        "decode_assumed_tokens_per_s_per_user": sps * tau,
+        "decode_assumed_tokens_per_s_per_npu": sps * tau * batch,
+    }
+
+
+def run_decode(engine, point, prime_params, params, prefix, suffixes):
+    ids = prepare_batch(engine, point, prime_params, params, prefix, suffixes)
+    pending = ids.copy()
+    scheduler = engine.engine_core.engine_core.scheduler
+    original = scheduler.schedule
+    started = set()
+    width = point["nextn"] + 1
+    full_decode = False
+    steady = False
+
+    def observe(*args, **kwargs):
+        nonlocal full_decode
+        batch = original(*args, **kwargs)
+        require(not batch.preempted_req_ids, "Preempted decode request, check KV capacity")
+        for req in batch.scheduled_new_reqs:
+            require(req.num_computed_tokens == PREFIX, f"Unexpected hit {req.num_computed_tokens}")
+            require(req.req_id not in started, "Re-admission during decode")
+            started.add(req.req_id)
+        if steady:
+            counts = batch.num_scheduled_tokens
+            full_decode = (
+                not batch.scheduled_new_reqs
+                and counts.keys() == started
+                and all(n == width for n in counts.values())
+                and all(
+                    len(batch.scheduled_spec_decode_tokens.get(k, ())) == width - 1 for k in counts
+                )
+            )
+        return batch
+
+    scheduler.schedule = observe
+    samples = []
+    startup = 0
+    try:
+        # An early request may already be decoding. Wait for the last first
+        # token on every DP rank. Never add an extra barrier in the timed loop.
+        pc = engine.vllm_config.parallel_config
+        while pc.has_unfinished_dp(engine.dp_group, bool(pending)):
+            startup += 1
+            for out in engine.step():
+                require(not out.finished, "Decode request ended during admission")
+                if out.request_id in pending:
+                    require(
+                        out.num_cached_tokens == PREFIX and len(out.prompt_token_ids) == CONTEXT,
+                        f"Request {out.request_id} cache or prompt length mismatch",
+                    )
+                    require(len(out.outputs[0].token_ids) == 1, "Missing first token")
+                    pending.remove(out.request_id)
+            require(
+                startup < point["max_tokens"] // width - DECODE_WARMUP - DECODE_MEASURE,
+                "Admission too slow for a full decode window, check KV capacity",
+            )
+        require(len(started) == len(ids), "Incomplete decode batch")
+        steady = True
+        for i in range(DECODE_WARMUP + DECODE_MEASURE + 1):
+            full_decode = False
+            outputs = engine.step()
+            stamp = time.perf_counter()
+            require(
+                full_decode, f"Decode step {i}: expected {len(ids)} requests x {width} positions"
+            )
+            require(
+                len(outputs) == len(ids) and {out.request_id for out in outputs} == ids,
+                f"Decode step {i}: incomplete output batch",
+            )
+            lengths = [len(out.outputs[0].token_ids) for out in outputs]
+            require(
+                not any(out.finished for out in outputs)
+                and min(lengths) > 0
+                and max(lengths) <= width,
+                "Expected one unfinished DELTA output per request",
+            )
+            if i >= DECODE_WARMUP:
+                samples.append((stamp, sum(lengths)))
+    finally:
+        scheduler.schedule = original
+    engine.abort_request(sorted(ids))
+    return {
+        **summarize_decode(point, samples),
+        "cache_hit_histogram": {PREFIX: len(started)},
+        "startup_steps": startup,
+        "step_tokens": [n for _, n in samples[1:]],
+        "step_end_seconds": [t - samples[0][0] for t, _ in samples[1:]],
+    }
+
+
+def engine_options(args, point):
+    opts = {
         "model": args.model,
         "tokenizer_mode": "deepseek_v41",
         "trust_remote_code": True,
         "tensor_parallel_size": 1,
         "enable_expert_parallel": True,
         "max_model_len": args.max_model_len,
-        "max_num_seqs": args.max_num_seqs,
+        "max_num_seqs": max(args.max_num_seqs, point.get("decode_num_requests", 0)),
         "max_num_batched_tokens": point["prefill_batch_size"],
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "enable_prefix_caching": True,
@@ -190,10 +327,12 @@ def engine_options(args, point):
         "quantization": "deepseek_v4_fp8",
         "engram_config": {"cpu_offload": True, "dp_shared_memory": True},
         "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
-        "speculative_config": {"method": "dspark", "num_speculative_tokens": 5},
         "additional_config": {"multistream_overlap_shared_expert": True, "combine_quant_mode": 4},
         "disable_log_stats": True,
     }
+    if nextn := point.get("nextn", 5):
+        opts["speculative_config"] = {"method": "dspark", "num_speculative_tokens": nextn}
+    return opts
 
 
 def worker(rank, port, directory, args, point):
@@ -261,7 +400,30 @@ def worker(rank, port, directory, args, point):
             f"[DP{rank}] Priming {PREFIX} tokens, then {point['batch_num_requests']} requests",
             flush=True,
         )
-        result = run_batch(engine, point, params, *inputs)
+        if "decode_num_requests" in point:
+            from vllm.sampling_params import RequestOutputKind
+
+            spec = cfg.speculative_config
+            require(
+                (spec.num_speculative_tokens if spec else 0) == point["nextn"],
+                "Runtime changed the requested DSpark width",
+            )
+            decode_params = SamplingParams(
+                temperature=0.3,
+                top_p=0.95,
+                top_k=1024,
+                logprobs=5,
+                ignore_eos=True,
+                max_tokens=point["max_tokens"],
+                detokenize=False,
+                output_kind=RequestOutputKind.DELTA,
+                stream_interval=1,
+            )
+            result = run_decode(engine, point, params, decode_params, *inputs)
+            metric = DECODE_METRIC
+        else:
+            result = run_batch(engine, point, params, *inputs)
+            metric = METRIC
         result.update(
             rank=rank,
             async_scheduling=cfg.scheduler_config.async_scheduling,
@@ -269,7 +431,7 @@ def worker(rank, port, directory, args, point):
             block_size=cfg.cache_config.block_size,
         )
         (directory / f"rank{rank}.json").write_text(json.dumps(result, indent=2))
-        print(f"[DP{rank}] {result[METRIC]:.1f} tokens/s/NPU", flush=True)
+        print(f"[DP{rank}] {result[metric]:.1f} tokens/s/NPU", flush=True)
     finally:
         engine.engine_core.shutdown()
 
@@ -319,14 +481,18 @@ def run_point(args, point, directory):
 def combine(args, point, ranks):
     require([r["rank"] for r in ranks] == list(range(DP)), "Missing or duplicate DP ranks")
     require(len({r["device"] for r in ranks}) == DP, "Ranks did not bind eight distinct NPUs")
-    require(
-        all(r["step_tokens"] == ranks[0]["step_tokens"] for r in ranks),
-        "Ranks scheduled different token counts",
-    )
+    decode = "decode_num_requests" in point
+    mode = "decode" if decode else "prefill"
+    if not decode:
+        require(
+            all(r["step_tokens"] == ranks[0]["step_tokens"] for r in ranks),
+            "Ranks scheduled different token counts",
+        )
     # DeepInfer emits rank 0; save all ranks as diagnostics, not as extra tokens.
-    win = {k: v for k, v in ranks[0].items() if k.startswith("prefill_")}
+    win = {k: v for k, v in ranks[0].items() if k.startswith(mode + "_")}
     return {
         "engine": "vllm-ascend",
+        "mode": mode,
         "model_name": args.model,
         "context_length": CONTEXT,
         "cached_tokens": PREFIX,
@@ -340,53 +506,126 @@ def combine(args, point, ranks):
         "swa_bounded_replay": False,
         "prefix_pattern": "shared_per_dp_distinct_suffix",
         "seed": args.seed,
-        "tokens_per_s_by_rank": [r[METRIC] for r in ranks],
+        "tokens_per_s_by_rank": [r[DECODE_METRIC if decode else METRIC] for r in ranks],
         "async_scheduling": ranks[0]["async_scheduling"],
         **point,
         **win,
     }
 
 
-def load_reference(path):
-    if not path:
-        return {}
+def read_rows(paths):
+    for path in paths:
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            if line.strip():
+                yield json.loads(line)
+
+
+def load_references(paths, mode, points):
+    """Read multiple single-point or sweep JSONLs. Keep the last successful row."""
     refs = {}
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        if not line.strip():
+    decode = mode == "decode"
+    key = "decode_num_requests" if decode else "prefill_batch_size"
+    metric = "decode_avg_sps" if decode else METRIC
+    for data in read_rows(paths):
+        if metric not in data or data.get(key) not in points:
             continue
-        data = json.loads(line)
-        if METRIC not in data:
-            continue
-        budget = data["prefill_batch_size"]
-        if budget not in POINTS:
-            continue
+        n = data[key]
+        point = points[n]
+        # Upstream serializes argparse's --cp via vars(args). Some downstream
+        # runs additionally or exclusively expose cp_size.
+        require(
+            data.get("cp", data.get("cp_size")) == 1 and data.get("cp_size", 1) == 1,
+            f"DeepInfer {key}={n}: expected cp or cp_size equal to 1",
+        )
         required = {
             "context_length": CONTEXT,
             "non_cached_tokens": SUFFIX,
             "ep_size": DP,
             "dp_size": DP,
-            "cp_size": 1,
-            "batch_num_requests": plan(budget)["batch_num_requests"],
+            "prefill_batch_size": point["prefill_batch_size"],
         }
-        for key, value in required.items():
+        if decode:
+            required.update(nextn=point["nextn"], mtp_varlen=False, yoco_clip=0)
+        else:
+            required["batch_num_requests"] = point["batch_num_requests"]
+        for field, expected in required.items():
             require(
-                data.get(key) == value,
-                f"DeepInfer MNBT={budget}: {key}={data.get(key)}, expected {value}",
+                data.get(field) == expected,
+                f"DeepInfer {key}={n}: {field}={data.get(field)}, expected {expected}",
             )
         require(
-            data.get("cached_tokens", PREFIX) == PREFIX and not data.get("profile"),
-            f"DeepInfer MNBT={budget}: check cached_tokens and PROFILE=0",
+            data.get("cached_tokens", PREFIX) == PREFIX
+            and not data.get("profile")
+            and data.get("prompt_mode", "text") == "text"
+            and data.get("engine") != "vllm-ascend",
+            f"Check DeepInfer input, cache and PROFILE=0 for {n}",
         )
-        require(data[METRIC] > 0 and math.isfinite(data[METRIC]), "Invalid reference throughput")
-        refs[budget] = data[METRIC]  # latest successful point, as in plot_pareto.py
-    require(refs, "No DeepInfer prefill results found")
+        require(data[metric] > 0 and math.isfinite(data[metric]), "Invalid reference metric")
+        if not decode and "prefill_window_steps" in data:
+            require(
+                0 < data["prefill_window_steps"] <= MEASURE
+                and data["prefill_window_tokens"] == n * data["prefill_window_steps"],
+                f"DeepInfer MNBT={n}: inconsistent measurement window",
+            )
+        refs[n] = data
+    if paths:
+        require(refs, f"No matching DeepInfer {mode} results")
     return refs
+
+
+def summary_row(result, ref):
+    """Only compare like-for-like rates. Never divide projected by delivered tokens."""
+    decode = "decode_avg_sps" in result
+    mode = "decode" if decode else "prefill"
+    steps = mode + "_window_steps"
+    row = {
+        "mnbt": result["prefill_batch_size"],
+        "requests_per_dp": result["batch_num_requests"],
+        "vllm_steps": result[steps],
+        "deepinfer_steps": ref.get(steps),
+        "step_ms": result[mode + "_step_ms"],
+    }
+    if decode:
+        sps = result["decode_avg_sps"]
+        tau = 1 + result["nextn"] * result["assumed_acceptance"]
+        di = ref.get("decode_avg_sps")
+        count = result["decode_num_requests"]
+        row.update(
+            nextn=result["nextn"],
+            assumed_acceptance=result["assumed_acceptance"],
+            vllm_sps=sps,
+            deepinfer_sps=di,
+            deepinfer_step_ms=1000 / di if di else None,
+            vllm_actual_tps_user=result["decode_actual_tokens_per_s_per_user"],
+            vllm_actual_tps_npu=result[DECODE_METRIC],
+            vllm_assumed_tps_user=sps * tau,
+            deepinfer_assumed_tps_user=di * tau if di else None,
+            vllm_assumed_tps_npu=sps * tau * count,
+            deepinfer_assumed_tps_npu=di * tau * count if di else None,
+            deepinfer_over_vllm_sps=di / sps if di else None,
+        )
+    else:
+        rate = result[METRIC]
+        di = ref.get(METRIC)
+        row.update(
+            vllm_tokens_per_s_per_npu=rate,
+            deepinfer_tokens_per_s_per_npu=di,
+            deepinfer_step_ms=1000 * ref["prefill_window_seconds"] / ref[steps]
+            if ref.get("prefill_window_seconds")
+            else None,
+            deepinfer_over_vllm=di / rate if di else None,
+        )
+    return row
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--mode", choices=["prefill", "decode"], default="prefill")
     cli.add_argument("--model", default="/home/models/DeepSeek-V4.1-Flash")
-    cli.add_argument("--mnbt", type=int, nargs="+", choices=POINTS, default=list(POINTS))
+    cli.add_argument("--mnbt", type=int, nargs="+", choices=POINTS)
+    cli.add_argument("--decode-batches", type=int, nargs="+", choices=DECODE_BATCHES)
+    cli.add_argument("--nextn", type=int, choices=(0, 3, 5), help="Decode DSpark width, default 3")
+    cli.add_argument("--draft-acceptance", type=float, default=0.75, help="Projection only")
     cli.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     cli.add_argument("--max-model-len", type=int, default=1048576)
     cli.add_argument("--max-num-seqs", type=int, default=64)
@@ -394,43 +633,109 @@ def main():
     cli.add_argument("--seed", type=int, default=0)
     cli.add_argument("--timeout", type=int, default=5400, help="Seconds per sweep point")
     cli.add_argument("--out", type=Path, help="New output directory")
-    cli.add_argument("--deepinfer-results", type=Path, help="DeepInfer sweep results.jsonl")
+    cli.add_argument(
+        "--deepinfer-results", type=Path, nargs="+", default=[], help="DeepInfer sweep JSONLs"
+    )
+    cli.add_argument(
+        "--vllm-results", type=Path, nargs="+", help="Report from saved results, no engine"
+    )
     cli.add_argument("--dry-run", action="store_true", help="Validate plan without loading vLLM")
     args = cli.parse_args()
+    decode = args.mode == "decode"
+    if decode:
+        budgets = args.mnbt or [32768]
+        if len(budgets) != 1 or not 0 <= args.draft_acceptance <= 1:
+            cli.error("Decode needs one fixed MNBT and acceptance in [0,1]")
+        nextn = 3 if args.nextn is None else args.nextn
+        values = args.decode_batches or DECODE_BATCHES
+        points = {n: decode_plan(n, budgets[0], nextn, args.draft_acceptance) for n in values}
+    else:
+        if args.decode_batches or args.nextn is not None:
+            cli.error("Pass --mode decode to set decode batches or nextn")
+        values = args.mnbt or POINTS
+        points = {n: plan(n) for n in values}
     if (
         not 0 < args.gpu_memory_utilization <= 1
-        or args.max_model_len <= CONTEXT
-        or args.max_num_seqs < max(args.mnbt) // SUFFIX
+        or args.max_model_len < CONTEXT + max(p.get("max_tokens", 1) for p in points.values())
         or args.max_num_seqs < 1
+        or (not decode and args.max_num_seqs < max(values) // SUFFIX)
         or args.timeout <= 0
         or args.omp_num_threads <= 0
-        or len(set(args.mnbt)) != len(args.mnbt)
+        or len(set(values)) != len(values)
     ):
-        cli.error("Check memory, model length, max sequences, timeout and duplicate budgets")
-    refs = load_reference(args.deepinfer_results)
+        cli.error("Check memory, model length, max sequences, timeout and duplicate sweep points")
+    refs = load_references(args.deepinfer_results, args.mode, points)
     print(f"DP{DP} TP1 EP{DP} | context={CONTEXT} hit={PREFIX} new={SUFFIX}")
-    print("MNBT   requests/DP   full steps   window steps   window tokens/DP")
-    for n in args.mnbt:
-        p = plan(n)
+    if decode:
         print(
-            f"{n:5} {p['batch_num_requests']:13} {p['full_steps']:12} {MEASURE:14} {n * MEASURE:18}"
+            f"Decode nextn={nextn}, assumed acceptance={args.draft_acceptance:.2%}, "
+            f"warmup={DECODE_WARMUP}, measured intervals={DECODE_MEASURE}"
         )
+        print("MNBT   requests/DP   max_seqs   output limit")
+        for n, p in points.items():
+            print(
+                f"{p['prefill_batch_size']:5} {n:13} {max(n, args.max_num_seqs):10} {p['max_tokens']:14}"
+            )
+    else:
+        print("MNBT   requests/DP   full steps   window steps   window tokens/DP")
+        for n, p in points.items():
+            print(
+                f"{n:5} {p['batch_num_requests']:13} {p['full_steps']:12} {MEASURE:14} {n * MEASURE:18}"
+            )
+    if refs and points.keys() - refs.keys():
+        warnings.warn(f"Missing DeepInfer points: {sorted(points.keys() - refs.keys())}")
     if args.dry_run:
         return
-    if not Path(args.model).is_dir():
-        cli.error(f"Local model directory not found: {args.model}")
-    packages = {pkg: version(pkg) for pkg in ("vllm", "vllm-ascend", "torch", "torch-npu")}
-    for pkg, expected in (("vllm", "0.34.0"), ("vllm-ascend", "0.34.0rc1")):
-        if packages[pkg].split("+")[0] != expected:
-            warnings.warn(
-                f"Expected {pkg} {expected}, found {packages[pkg]}. Verify the image tag."
+    saved = {}
+    packages = {}
+    if args.vllm_results:
+        key = "decode_num_requests" if decode else "prefill_batch_size"
+        for row in read_rows(args.vllm_results):
+            require(
+                row.get("engine") == "vllm-ascend" and row.get("mode", "prefill") == args.mode,
+                "Wrong saved engine or mode",
             )
-    root = args.out or Path("results") / datetime.now().strftime("prefill-%Y%m%d-%H%M%S")
+            n = row[key]
+            if n in points:
+                require(
+                    row["prefill_batch_size"] == points[n]["prefill_batch_size"]
+                    and row["batch_num_requests"] == points[n]["batch_num_requests"]
+                    and all(
+                        row[k] == v
+                        for k, v in {
+                            "context_length": CONTEXT,
+                            "cached_tokens": PREFIX,
+                            "non_cached_tokens": SUFFIX,
+                            "dp_size": DP,
+                            "ep_size": DP,
+                            "cp_size": 1,
+                        }.items()
+                    ),
+                    f"Wrong saved workload for {n}",
+                )
+                if decode:
+                    require(
+                        row["nextn"] == nextn
+                        and row["assumed_acceptance"] == args.draft_acceptance,
+                        "Wrong nextn or assumed acceptance in saved run",
+                    )
+                saved[n] = row
+        require(saved, "No matching vLLM results")
+    else:
+        if not Path(args.model).is_dir():
+            cli.error(f"Local model directory not found: {args.model}")
+        packages = {pkg: version(pkg) for pkg in ("vllm", "vllm-ascend", "torch", "torch-npu")}
+        for pkg, expected in (("vllm", "0.34.0"), ("vllm-ascend", "0.34.0rc1")):
+            if packages[pkg].split("+")[0] != expected:
+                warnings.warn(
+                    f"Expected {pkg} {expected}, found {packages[pkg]}. Verify the image tag."
+                )
+    root = args.out or Path("results") / datetime.now().strftime(f"{args.mode}-%Y%m%d-%H%M%S")
     root.mkdir(parents=True, exist_ok=False)
     config = {
         "args": vars(args),
         "packages": packages,
-        "engine_options": [engine_options(args, plan(n)) for n in args.mnbt],
+        "engine_options": [] if saved else [engine_options(args, p) for p in points.values()],
     }
     (root / "config.json").write_text(json.dumps(config, indent=2, default=str))
     print(f"Output: {root.resolve()}", flush=True)
@@ -438,39 +743,21 @@ def main():
         (root / "results.jsonl").open("w") as raw,
         (root / "summary.csv").open("w", newline="") as table,
     ):
-        writer = csv.writer(table)
-        writer.writerow(
-            [
-                "mnbt",
-                "requests_per_dp",
-                "step_ms",
-                "vllm_tokens_per_s_per_npu",
-                "deepinfer_tokens_per_s_per_npu",
-                "deepinfer_over_vllm",
-            ]
-        )
-        for n in args.mnbt:
-            print(f"Starting MNBT={n}", flush=True)
-            result = run_point(args, plan(n), root / str(n))
-            rate = result[METRIC]
-            ratio = refs[n] / rate if n in refs else None
+        writer = None
+        for n, point in points.items():
+            if saved and n not in saved:
+                warnings.warn(f"No saved vLLM point for {n}")
+                continue
+            print(f"{args.mode} point {n}", flush=True)
+            result = saved[n] if saved else run_point(args, point, root / str(n))
             print(json.dumps(result), file=raw, flush=True)
-            writer.writerow(
-                [
-                    n,
-                    result["batch_num_requests"],
-                    result["prefill_step_ms"],
-                    rate,
-                    refs.get(n),
-                    ratio,
-                ]
-            )
+            row = summary_row(result, refs.get(n, {}))
+            if writer is None:
+                writer = csv.DictWriter(table, fieldnames=list(row))
+                writer.writeheader()
+            writer.writerow(row)
             table.flush()
-            print(
-                f"MNBT={n}  {result['prefill_step_ms']:.2f} ms/step  {rate:.1f} tokens/s/NPU"
-                + (f"  DeepInfer/vLLM={ratio:.3f}x" if ratio else ""),
-                flush=True,
-            )
+            print(json.dumps(row), flush=True)
 
 
 if __name__ == "__main__":

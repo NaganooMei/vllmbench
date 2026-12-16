@@ -1,4 +1,6 @@
-# DeepSeek-V4.1-Flash 离线 Prefill 基线
+# DeepSeek-V4.1-Flash 离线 Prefill 和 Decode 基线
+
+默认跑 Prefill。独立 Decode 扫描使用 `--mode decode`。完整跨引擎执行步骤见 [执行说明](RUNBOOK.md)。
 
 适用于单机 8 × 950DT、原版 MXFP 权重和 `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`。引擎配套 vLLM 0.34.0。脚本只依赖镜像自带的包，无需安装 DeepInfer、启动服务或合入优化 PR。只加载可信的本地模型目录。
 
@@ -27,7 +29,24 @@ python -u offline_prefill/bench.py \
   --out results/vllm-950dt
 ```
 
-## 每个 DP 的实际工作量
+## Decode 扫描
+
+```bash
+python offline_prefill/bench.py --mode decode --dry-run
+python -u offline_prefill/bench.py --mode decode --decode-batches 8
+python -u offline_prefill/bench.py --mode decode --deepinfer-results /path/to/decode/results.jsonl
+```
+
+默认每 DP 为 8、16、32、64、128、256 路，MNBT 固定为 32768，`max_num_seqs` 至少等于当前并发数。每档独立加载模型。使用同一 124K 热前缀加不同 4K 后缀，只提交需要持续生成的请求。DeepInfer 为测 Prefill 还会补充短请求，vLLM 在入场阶段可能先为已就绪的请求生成若干 token。这些步骤不计时，两边稳态的实际上下文长度可能略有差异。
+
+所有 DP 收到全部首 token 后，按 [DeepInfer 的两个不计时循环](https://github.com/deepseek-ai/DeepInfer/blob/5393484/examples/benchmark.py#L511-L522) 跑 50 + 60 步，再以 61 个时间戳取 60 个间隔。检查每步请求集合、每条请求的验证位置数和实际增量输出。发生抢占、提前结束、未满并发或投机宽度变化就报错。测量结束后终止本批请求。异步引擎按稳定返回的 DELTA 计数。
+
+- `decode_avg_sps` 是每秒步数。`vllm_actual_tps_npu` 按实际返回的 token 统计，`vllm_actual_tps_user` 为每路平均值。
+- 默认 `--nextn 3 --draft-acceptance 0.75`。后者仅用于[曲线换算](https://github.com/deepseek-ai/DeepInfer/blob/5393484/examples/sweep/plot_pareto.py#L58-L68)。两边的 `*_assumed_tps_npu` 均按 SPS × 并发 × 3.25 计算。DeepInfer 的原始满接受吞吐不参与此比值。vLLM 实际拒绝采样、DeepInfer 固定宽度和两边路由策略仍可能影响步时。
+- `deepinfer_over_vllm_sps` 为相同宽度和并发下的步速比。需要去掉投机差异时，双方单独跑 `nextn=0`。若 32K 初始预算无法运行，双方统一改用较小的 MNBT 并单独归档。
+- 两个模式都支持 `--deepinfer-results a.jsonl b.jsonl`。已有 vLLM 输出时加 `--vllm-results x.jsonl y.jsonl` 只汇总，不加载权重。只传入同一模型、同一引擎配置、同一模式的文件。按顺序保留各点最后一条成功数据，汇总同时记录两侧实际窗口步数。
+
+## Prefill 每个 DP 的实际工作量
 
 每个 rank 独立生成一段 126,976 token 的随机前缀，先用一个请求将它写入本地 KV 缓存。预热完成后，所有正式请求先入队，随后才开始调用 `engine.step()`。每条正式请求的总长为 131,072，后缀为 4,096 个随机 token，同一 DP 的各个后缀首 token 互不相同。这样即使之前的请求仍在缓存中，也不会额外命中后缀。只采样 1 个输出 token，不进行下一轮 Decode。
 
@@ -49,7 +68,7 @@ python -u offline_prefill/bench.py \
 
 默认输出到 `results/prefill-日期-时间/`。
 
-- `summary.csv` 给出平均步时和单卡吞吐。提供对照文件时，最后一列为 DeepInfer 吞吐除以 vLLM 吞吐，超过 1 代表 DeepInfer 更快。相同档位使用最后一条有吞吐的对照记录，缺失项留空。需自行确认两次使用相同权重和硬件。
+- Prefill 的 `summary.csv` 给出平均步时和单卡吞吐。提供对照文件时，最后一列为 DeepInfer 吞吐除以 vLLM 吞吐，超过 1 代表 DeepInfer 更快。相同档位使用最后一条有吞吐的对照记录，缺失项留空。需自行确认两次使用相同权重和硬件。
 - `results.jsonl` 与 DeepInfer 对齐，主值取 DP rank 0 的 `prefill_tokens_per_s_per_gpu`，单位为新增 tokens/s/NPU，另存八个 rank 各自的速率。这里每个 DP 使用一张 NPU，无需再除以 8。
 - `config.json` 保存包版本和引擎参数。各档目录下的 `rank0.json` 到 `rank7.json` 保存设备号、实际命中直方图、每步调度量及相对时间戳。
 

@@ -157,11 +157,162 @@ class PrefillTests(unittest.TestCase):
                 "prefill_tokens_per_s_per_gpu": 32000,
             }
             path.write_text(json.dumps(row))
-            self.assertEqual(bench.load_reference(path), {8192: 32000})
+            points = {8192: bench.plan(8192)}
+            self.assertEqual(bench.load_references([path], "prefill", points), {8192: row})
             row["non_cached_tokens"] = 8192
             path.write_text(json.dumps(row))
             with self.assertRaisesRegex(RuntimeError, "non_cached_tokens"):
-                bench.load_reference(path)
+                bench.load_references([path], "prefill", points)
+
+
+class FakeDecodeEngine(FakeEngine):
+    """Mix admission and generation, then return one DELTA per active request."""
+
+    def __init__(self, nextn=3, delivered=2):
+        super().__init__(32768)
+        self.dp_group = object()
+        self.vllm_config = NS(parallel_config=NS(has_unfinished_dp=lambda group, pending: pending))
+        self.nextn, self.delivered = nextn, delivered
+        self.active = set()
+        self.decode_calls = 0
+
+    def schedule(self):
+        admitted = list(self.waiting)[:8]
+        drafts = {k: [-1] * self.nextn for k in self.active}
+        counts = {k: self.nextn + 1 for k in self.active}
+        for k in admitted:
+            del self.waiting[k]
+            counts[k] = bench.SUFFIX
+        self.active.update(admitted)
+        return NS(
+            scheduled_new_reqs=[NS(req_id=k, num_computed_tokens=self.hit) for k in admitted],
+            num_scheduled_tokens=counts,
+            scheduled_spec_decode_tokens=drafts,
+            preempted_req_ids=None,
+        )
+
+    def step(self):
+        if "prime" in self.waiting:
+            return super().step()
+        batch = self.schedule()
+        new = {r.req_id for r in batch.scheduled_new_reqs}
+        if not new:
+            self.decode_calls += 1
+        return [
+            NS(
+                request_id=k,
+                prompt_token_ids=range(bench.CONTEXT),
+                num_cached_tokens=self.hit,
+                finished=False,
+                outputs=[NS(token_ids=[1] * (1 if k in new else self.delivered))],
+            )
+            for k in self.active
+        ]
+
+    def abort_request(self, ids):
+        self.active.difference_update(ids)
+
+
+class DecodeTests(unittest.TestCase):
+    def test_fixed_batch_and_actual_vs_assumed_rates(self):
+        p = bench.decode_plan(16, 32768, 3, 0.75)
+        engine = FakeDecodeEngine()
+        times = [i / 8 for i in range(171)]
+        with patch.object(bench.time, "perf_counter", side_effect=times):
+            result = bench.run_decode(engine, p, None, None, *inputs(16))
+        self.assertFalse(engine.active)
+        self.assertEqual(engine.decode_calls, 171)
+        self.assertEqual(result["startup_steps"], 2)
+        self.assertEqual(result["decode_window_steps"], 60)
+        self.assertEqual(result["decode_window_tokens"], 60 * 16 * 2)
+        self.assertEqual(result["decode_avg_sps"], 8)
+        self.assertEqual(result[bench.DECODE_METRIC], 256)
+        self.assertEqual(result["decode_assumed_tokens_per_s_per_npu"], 416)
+        ref = {"decode_avg_sps": 10, "decode_window_steps": 54, "decode_tokens_per_s_per_gpu": 640}
+        row = bench.summary_row({**result, **p}, ref)
+        self.assertEqual(row["deepinfer_assumed_tps_npu"], 520)
+        self.assertEqual(row["deepinfer_over_vllm_sps"], 1.25)
+
+    def test_without_speculation(self):
+        p = bench.decode_plan(8, 32768, 0, 0.75)
+        result = bench.run_decode(FakeDecodeEngine(0, 1), p, None, None, *inputs(8))
+        self.assertAlmostEqual(
+            result[bench.DECODE_METRIC], result["decode_assumed_tokens_per_s_per_npu"]
+        )
+
+    def test_invalid_width_and_hit(self):
+        p = bench.decode_plan(8, 32768, 3, 0.75)
+        with self.assertRaisesRegex(RuntimeError, "expected 8 requests"):
+            bench.run_decode(FakeDecodeEngine(5), p, None, None, *inputs(8))
+        engine = FakeDecodeEngine()
+        engine.hit = bench.PREFIX - 128
+        with self.assertRaisesRegex(RuntimeError, "Unexpected hit"):
+            bench.run_decode(engine, p, None, None, *inputs(8))
+
+    def test_reject_mixed_reference(self):
+        p = bench.decode_plan(8, 32768, 3, 0.75)
+        ref = {
+            "ep_size": 8,
+            "dp_size": 8,
+            "cp": 1,
+            "context_length": 131072,
+            "non_cached_tokens": 4096,
+            "prefill_batch_size": 32768,
+            "nextn": 3,
+            "decode_num_requests": 8,
+            "decode_avg_sps": 10,
+            "mtp_varlen": False,
+            "yoco_clip": 0,
+        }
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "results.jsonl"
+            path.write_text(json.dumps(ref))
+            self.assertEqual(bench.load_references([path], "decode", {8: p})[8], ref)
+            path.write_text(json.dumps({**ref, "cp_size": 2}))
+            with self.assertRaisesRegex(RuntimeError, "cp_size"):
+                bench.load_references([path], "decode", {8: p})
+            for key, bad in (
+                ("nextn", 5),
+                ("mtp_varlen", True),
+                ("yoco_clip", 140),
+                ("ep_size", 64),
+            ):
+                path.write_text(json.dumps({**ref, key: bad}))
+                with self.assertRaisesRegex(RuntimeError, key):
+                    bench.load_references([path], "decode", {8: p})
+
+    def test_separate_prefill_files_with_nine_clean_steps(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            points = {n: bench.plan(n) for n in (2048, 4096)}
+            for n, p in points.items():
+                path = Path(d) / f"{n}.jsonl"
+                row = {
+                    **p,
+                    "dp_size": 8,
+                    "cp_size": 1,
+                    "ep_size": 8,
+                    "context_length": 131072,
+                    "non_cached_tokens": 4096,
+                    "prefill_window_steps": 9,
+                    "prefill_window_tokens": 9 * n,
+                    "prefill_window_seconds": 9,
+                    bench.METRIC: n,
+                }
+                path.write_text(json.dumps(row))
+                paths.append(path)
+            refs = bench.load_references(paths, "prefill", points)
+            self.assertEqual(set(refs), set(points))
+            ref = refs[4096]
+            result = {
+                **ref,
+                "prefill_window_steps": 10,
+                "prefill_step_ms": 2000,
+                bench.METRIC: 2048,
+            }
+            row = bench.summary_row(result, ref)
+            self.assertEqual((row["vllm_steps"], row["deepinfer_steps"]), (10, 9))
+            self.assertEqual(row["deepinfer_over_vllm"], 2)
 
 
 if __name__ == "__main__":
