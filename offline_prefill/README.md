@@ -82,7 +82,9 @@ vLLM 0.34.0 默认的 [稀疏缓存保留策略](https://github.com/vllm-project
 
 DeepInfer 在 [原生 benchmark](https://github.com/deepseek-ai/DeepInfer/blob/5393484/examples/benchmark.py#L337-L405) 中通过 `fork_seq` 继承前缀，使用相同后缀，前 64 条保留给后续 Decode。这里采用原生前缀缓存和不同后缀，调度包含缓存查询，且随机内容可能影响专家路由。
 
-本脚本采用 [vLLM Ascend 的 950DT 单机配置](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L212-L261)，DP8/TP1/EP8、Engram CPU 卸载及 DP 共享、DSpark 5、关闭 SWA bounded replay。该开关也会[关闭后段 Decoder 的裁剪](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/models/deepseek_v41/decoder_replay_layers.py#L153-L158)。DeepInfer 开启 140-token YoCo 裁剪和强制负载均衡。两边对齐的是输入规模、有效工作量和稳态计时，结果反映整套引擎配置的差异，不能直接归因于单个算子。
+默认 `--profile colocated` 采用 [vLLM Ascend 的 950DT 单机混部配置](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L212-L261)（DP8/TP1/EP8、Engram CPU 卸载及 DP 共享、DSpark 5、关闭 SWA bounded replay）。该开关也会[关闭后段 Decoder 的裁剪](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/models/deepseek_v41/decoder_replay_layers.py#L153-L158)，而 DeepInfer 开启 140-token YoCo 裁剪和强制负载均衡。
+
+排查 Prefill 性能或对标官方 5.2 节 950DT Prefill 配置 / 近期 `main` PR 时，可改用 `--profile prefill`（开启 `swa_bounded_replay=True`、`enforce_eager=True`、`enable_fused_mc2=3`、`multistream_engram_overlap=False`、`enable_cpu_binding=True`），并可叠加 `--force-eplb` 与 `--sparse-indexer-topk-backend deep_select`。完整原因分析与排查步骤见 [950DT 性能排查记录](TROUBLESHOOTING_950DT.md)。
 
 ## 本地测试
 

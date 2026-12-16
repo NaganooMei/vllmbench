@@ -13,9 +13,12 @@ from offline_prefill import bench
 class FakeEngine:
     """Submit full steps, return their outputs one call later, then drain."""
 
-    def __init__(self, budget, hit=bench.PREFIX):
+    def __init__(self, budget, hit=bench.PREFIX, replay=0):
         self.budget = budget
         self.hit = hit
+        self.replay = replay
+        self.prefix_replay_tokens = replay
+        self.requests = {}
         self.engine_core = NS(engine_core=NS(scheduler=self))
         self.waiting = {}
         self.outputs = []
@@ -34,6 +37,9 @@ class FakeEngine:
         ):
             raise AssertionError("bad prompt")
         self.waiting[name] = 0
+        self.requests[name] = NS(
+            prefill_stats=NS(num_local_cached_tokens=self.hit, num_external_cached_tokens=0)
+        )
 
     def has_unfinished_requests(self):
         return bool(self.waiting or self.outputs)
@@ -41,15 +47,16 @@ class FakeEngine:
     def schedule(self):
         new, counts = [], {}
         left = self.budget
+        per_req = bench.SUFFIX + self.replay
         while left and self.waiting:
             key = next(iter(self.waiting))
             done = self.waiting[key]
             if not done:
-                new.append(NS(req_id=key, num_computed_tokens=bench.PREFIX))
-            counts[key] = min(bench.SUFFIX - done, left)
+                new.append(NS(req_id=key, num_computed_tokens=self.hit - self.replay))
+            counts[key] = min(per_req - done, left)
             left -= counts[key]
             self.waiting[key] += counts[key]
-            if self.waiting[key] == bench.SUFFIX:
+            if self.waiting[key] == per_req:
                 del self.waiting[key]
                 self.outputs.append(
                     NS(
@@ -182,6 +189,89 @@ class PrefillTests(unittest.TestCase):
             path.write_text(json.dumps(row))
             with self.assertRaisesRegex(RuntimeError, "non_cached_tokens"):
                 bench.load_references([path], "prefill", points)
+
+    def test_swa_bounded_replay_workload_and_net_new_scaling(self):
+        plans = [bench.plan(n, replay_tokens=bench.SWA_REPLAY_TOKENS) for n in bench.POINTS]
+        self.assertEqual([p["full_steps"] for p in plans], [132, 66, 33, 31, 31])
+        self.assertEqual([p["tail_tokens"] for p in plans], [0, 0, 0, 15872, 31744])
+        for p in plans:
+            budget = p["prefill_batch_size"]
+            with self.subTest(budget=budget):
+                engine = FakeEngine(budget, hit=bench.PREFIX, replay=bench.SWA_REPLAY_TOKENS)
+                total_steps = p["full_steps"] + int(p["tail_tokens"] > 0)
+                times = [i * 0.125 for i in range(total_steps)] + [1000]
+                with patch.object(bench.time, "perf_counter", side_effect=times):
+                    row = bench.run_batch(engine, p, None, *inputs(p["batch_num_requests"]))
+                self.assertAlmostEqual(row["prefill_scheduled_tokens_per_s_per_gpu"], budget * 8)
+                self.assertAlmostEqual(
+                    row[bench.METRIC], budget * 8 * bench.SUFFIX / (bench.SUFFIX + 128)
+                )
+                self.assertEqual(row["prefill_step_ms"], 125)
+                self.assertEqual(len(row["step_tokens"]), total_steps)
+                if p["tail_tokens"]:
+                    self.assertEqual(row["step_tokens"][-1], p["tail_tokens"])
+
+        # Under SWA replay, a true cache miss to 126848 must still fail local_hit check.
+        stats = NS(num_local_cached_tokens=126848, num_external_cached_tokens=0)
+        sched = NS(requests={"0": NS(prefill_stats=stats)}, prefix_replay_tokens=128)
+        req = NS(req_id="0", num_computed_tokens=126848)
+        with self.assertRaisesRegex(RuntimeError, "local_hit=126848"):
+            bench.check_start(sched, req, first=False, expected_replay=128)
+
+    def test_engine_options_profiles_and_overrides(self):
+        base = NS(
+            model="/m",
+            max_model_len=1048576,
+            max_num_seqs=64,
+            gpu_memory_utilization=0.90,
+            profile="colocated",
+            swa_bounded_replay=None,
+            enforce_eager=None,
+            enable_fused_mc2=None,
+            force_eplb=False,
+            sparse_indexer_topk_backend=None,
+            async_scheduling=None,
+            prefill_nextn=5,
+        )
+        col = bench.engine_options(base, bench.plan(4096))
+        self.assertFalse(col["swa_bounded_replay"])
+        self.assertEqual(col["compilation_config"], {"cudagraph_mode": "FULL_DECODE_ONLY"})
+        self.assertNotIn("enforce_eager", col)
+        self.assertEqual(
+            col["additional_config"],
+            {"multistream_overlap_shared_expert": True, "combine_quant_mode": 4},
+        )
+
+        prefill_args = NS(
+            **{
+                **vars(base),
+                "profile": "prefill",
+                "force_eplb": True,
+                "sparse_indexer_topk_backend": "deep_select",
+            }
+        )
+        pre = bench.engine_options(prefill_args, bench.plan(8192, replay_tokens=128))
+        self.assertTrue(pre["swa_bounded_replay"])
+        self.assertTrue(pre["enforce_eager"])
+        self.assertNotIn("compilation_config", pre)
+        self.assertEqual(pre["sparse_indexer_topk_backend"], "deep_select")
+        self.assertEqual(
+            pre["speculative_config"],
+            {"method": "dspark", "num_speculative_tokens": 5, "enforce_eager": True},
+        )
+        self.assertEqual(
+            pre["additional_config"],
+            {
+                "multistream_engram_overlap": False,
+                "multistream_overlap_shared_expert": False,
+                "enable_cpu_binding": True,
+                "enable_fused_mc2": 3,
+                "enable_force_eplb": True,
+            },
+        )
+
+        no_spec = bench.engine_options(NS(**{**vars(prefill_args), "prefill_nextn": 0}), bench.plan(8192))
+        self.assertNotIn("speculative_config", no_spec)
 
 
 class FakeDecodeEngine(FakeEngine):

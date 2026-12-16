@@ -25,6 +25,7 @@ DP = 8
 CONTEXT = 131072
 SUFFIX = 4096
 PREFIX = CONTEXT - SUFFIX
+SWA_REPLAY_TOKENS = 128
 POINTS = (2048, 4096, 8192, 16384, 32768)
 WARMUP, MEASURE, PROFILE = 5, 10, 2
 METRIC = "prefill_tokens_per_s_per_gpu"
@@ -34,17 +35,47 @@ DECODE_MEASURE = 60
 DECODE_METRIC = "decode_actual_tokens_per_s_per_npu"
 
 
-def plan(budget):
+def resolve_engine_settings(args):
+    """Resolve effective profile and explicit ablation overrides."""
+    profile = getattr(args, "profile", "colocated")
+    prefill_profile = profile == "prefill"
+    swa_replay = getattr(args, "swa_bounded_replay", None)
+    if swa_replay is None:
+        swa_replay = prefill_profile
+    enforce_eager = getattr(args, "enforce_eager", None)
+    if enforce_eager is None:
+        enforce_eager = prefill_profile
+    fused_mc2 = getattr(args, "enable_fused_mc2", None)
+    if fused_mc2 is None and prefill_profile:
+        fused_mc2 = 3
+    return {
+        "profile": profile,
+        "swa_bounded_replay": swa_replay,
+        "enforce_eager": enforce_eager,
+        "enable_fused_mc2": fused_mc2,
+        "force_eplb": bool(getattr(args, "force_eplb", False)),
+        "sparse_indexer_topk_backend": getattr(args, "sparse_indexer_topk_backend", None),
+        "async_scheduling": getattr(args, "async_scheduling", None),
+        "prefill_nextn": getattr(args, "prefill_nextn", 5),
+    }
+
+
+def plan(budget, replay_tokens=0):
     # DeepInfer examples/benchmark.py at 5393484, PROFILE=0. Profile slots
     # still contribute to the request count, even in a non-profile sweep.
     supply = WARMUP + 2 * (MEASURE + 1) + 2 * PROFILE
     prefill = min(512, math.ceil(supply * budget / SUFFIX))
     requests = max(64, prefill)  # DeepInfer --decode_num_requests 64
+    per_req_scheduled = SUFFIX + replay_tokens
+    total_scheduled = requests * per_req_scheduled
     return {
         "prefill_batch_size": budget,
         "prefill_num_requests": prefill,
         "batch_num_requests": requests,
-        "full_steps": requests * SUFFIX // budget,
+        "prefix_replay_tokens": replay_tokens,
+        "scheduled_tokens_per_request": per_req_scheduled,
+        "full_steps": total_scheduled // budget,
+        "tail_tokens": total_scheduled % budget,
     }
 
 
@@ -54,25 +85,38 @@ def require(condition, message):
 
 
 def summarize(point, steps, hits):
-    """Validate the whole workload before using its final 11 step timestamps."""
+    """Validate the whole workload before using its final 11 full-step timestamps."""
     budget = point["prefill_batch_size"]
     count = point["batch_num_requests"]
+    replay = point.get("prefix_replay_tokens", 0)
+    per_req = point.get("scheduled_tokens_per_request", SUFFIX + replay)
+    full_count = point["full_steps"]
+    tail = point.get("tail_tokens", 0)
+    expected_steps = full_count + int(tail > 0)
     require(hits == {PREFIX: count}, f"Expected {count} hits of {PREFIX}, got {hits}")
-    require(len(steps) == point["full_steps"], f"Unexpected step count {len(steps)}")
-    require(all(n == budget for n, _ in steps), "Underfilled or oversized prefill step")
-    require(sum(n for n, _ in steps) == count * SUFFIX, "Scheduled token mismatch")
-    window = steps[WARMUP:][-(MEASURE + 1) :]
+    require(len(steps) == expected_steps, f"Unexpected step count {len(steps)}")
+    full = steps[:full_count]
+    require(all(n == budget for n, _ in full), "Underfilled or oversized prefill step")
+    if tail:
+        require(steps[-1][0] == tail, f"Unexpected tail step {steps[-1][0]}, expected {tail}")
+    require(sum(n for n, _ in steps) == count * per_req, "Scheduled token mismatch")
+    window = full[WARMUP:][-(MEASURE + 1) :]
     require(len(window) == MEASURE + 1, "Insufficient steady-state samples")
     intervals = [b[1] - a[1] for a, b in itertools.pairwise(window)]
     require(all(dt > 0 for dt in intervals), "Non-monotonic step timestamps")
     seconds = sum(intervals)
-    tokens = sum(n for n, _ in window[1:])
+    scheduled_tokens = sum(n for n, _ in window[1:])
+    # Under SWA bounded replay, each request schedules 4,096 + 128 = 4,224 tokens;
+    # scale back by 4096 / 4224 to report net new input tokens/s/NPU (matching PR #26090).
+    net_new_tokens = scheduled_tokens if replay == 0 else scheduled_tokens * SUFFIX / per_req
     return {
         "prefill_window_steps": len(intervals),
         "prefill_window_seconds": seconds,
-        "prefill_window_tokens": tokens,
+        "prefill_window_tokens": scheduled_tokens,
+        "prefill_window_net_new_tokens": net_new_tokens,
         "prefill_step_ms": 1000 * seconds / len(intervals),
-        METRIC: tokens / seconds,  # CP=TP=1, one NPU per rank
+        "prefill_scheduled_tokens_per_s_per_gpu": scheduled_tokens / seconds,
+        METRIC: net_new_tokens / seconds,  # CP=TP=1, one NPU per rank
     }
 
 
@@ -113,17 +157,20 @@ def prepare_batch(engine, point, prime_params, params, prefix, suffixes, guard):
     return pending
 
 
-def check_start(scheduler, req, first):
+def check_start(scheduler, req, first, expected_replay=0):
     """Report the raw hit separately from the post-replay scheduler offset."""
+    expected_start = PREFIX - expected_replay
     start = req.num_computed_tokens
-    if not first and start == PREFIX:
-        return
     live = getattr(scheduler, "requests", {}).get(req.req_id)
     stats = getattr(live, "prefill_stats", None)
+    local_hit = getattr(stats, "num_local_cached_tokens", None)
+    hit_ok = local_hit is None or local_hit == PREFIX
+    if not first and start == expected_start and hit_ok:
+        return
     coord = getattr(getattr(scheduler, "kv_cache_manager", None), "coordinator", None)
     detail = (
-        f"[{mp.current_process().name}] {req.req_id} starts at {start}, expected {PREFIX}. "
-        f"local_hit={getattr(stats, 'num_local_cached_tokens', None)} "
+        f"[{mp.current_process().name}] {req.req_id} starts at {start}, expected {expected_start}. "
+        f"local_hit={local_hit} "
         f"external_hit={getattr(stats, 'num_external_cached_tokens', None)} "
         f"prefix_replay_tokens={getattr(scheduler, 'prefix_replay_tokens', None)} "
         f"replay_start={getattr(req, 'replay_start', None)} "
@@ -131,7 +178,7 @@ def check_start(scheduler, req, first):
         f"scheduler_block_size={getattr(coord, 'scheduler_block_size', None)} "
         f"eagle_drop={getattr(scheduler, 'use_eagle_block_drop', None)}"
     )
-    require(start == PREFIX, detail)
+    require(start == expected_start and hit_ok, detail)
     print(detail, flush=True)
 
 
@@ -143,6 +190,11 @@ def run_batch(engine, point, params, prefix, suffixes, guard):
     # Observe the unmodified scheduler result on this instance only. Async
     # outputs may arrive later, so keep completion and submission separate.
     original = scheduler.schedule
+    replay = point.get("prefix_replay_tokens", 0)
+    per_req = point.get("scheduled_tokens_per_request", SUFFIX + replay)
+    full_count = point["full_steps"]
+    tail = point.get("tail_tokens", 0)
+    expected_steps = full_count + int(tail > 0)
     scheduled = 0
     started = set()
     totals = Counter()
@@ -154,7 +206,7 @@ def run_batch(engine, point, params, prefix, suffixes, guard):
         batch = original(*args, **kwargs)
         require(not batch.preempted_req_ids, "Preemption makes this point invalid")
         for req in batch.scheduled_new_reqs:
-            check_start(scheduler, req, not started)
+            check_start(scheduler, req, not started, expected_replay=replay)
             require(req.req_id not in started, "Request was re-admitted")
             started.add(req.req_id)
         scheduled += batch.total_num_scheduled_tokens
@@ -168,13 +220,22 @@ def run_batch(engine, point, params, prefix, suffixes, guard):
             outputs = engine.step()
             stamp = time.perf_counter()
             if scheduled:
+                idx = len(steps)
+                if idx < full_count:
+                    expected = point["prefill_batch_size"]
+                elif tail and idx == full_count:
+                    expected = tail
+                else:
+                    raise RuntimeError(
+                        f"Unexpected extra step {idx + 1} scheduling {scheduled} tokens"
+                    )
                 require(
-                    scheduled == point["prefill_batch_size"],
-                    f"Step {len(steps) + 1} scheduled {scheduled} tokens, expected "
-                    f"{point['prefill_batch_size']}. Check KV capacity and scheduler limits.",
+                    scheduled == expected,
+                    f"Step {idx + 1} scheduled {scheduled} tokens, expected "
+                    f"{expected}. Check KV capacity and scheduler limits.",
                 )
                 steps.append((scheduled, stamp))
-            elif steps and len(steps) < point["full_steps"]:
+            elif steps and len(steps) < expected_steps:
                 raise RuntimeError("Empty step inside prefill workload")
             for out in outputs:
                 if not out.finished:
@@ -196,7 +257,7 @@ def run_batch(engine, point, params, prefix, suffixes, guard):
     require(
         len(started) == point["batch_num_requests"]
         and started == totals.keys()
-        and all(n == SUFFIX for n in totals.values()),
+        and all(n == per_req for n in totals.values()),
         "Per-request token mismatch",
     )
     return {
@@ -336,6 +397,26 @@ def run_decode(engine, point, prime_params, params, prefix, suffixes, guard):
 
 
 def engine_options(args, point):
+    settings = resolve_engine_settings(args)
+    decode = "decode_num_requests" in point
+    if settings["profile"] == "prefill":
+        additional_config = {
+            "multistream_engram_overlap": False,
+            "multistream_overlap_shared_expert": False,
+            "enable_cpu_binding": True,
+        }
+    else:
+        additional_config = {
+            "multistream_overlap_shared_expert": True,
+            "combine_quant_mode": 4,
+        }
+    if settings["enable_fused_mc2"] is not None:
+        additional_config["enable_fused_mc2"] = settings["enable_fused_mc2"]
+        if settings["enable_fused_mc2"] > 0:
+            additional_config["multistream_overlap_shared_expert"] = False
+    if settings["force_eplb"]:
+        additional_config["enable_force_eplb"] = True
+
     opts = {
         "model": args.model,
         "tokenizer_mode": "deepseek_v41",
@@ -349,15 +430,27 @@ def engine_options(args, point):
         "enable_prefix_caching": True,
         "enable_chunked_prefill": True,
         "block_size": 128,
-        "swa_bounded_replay": False,
+        "swa_bounded_replay": False if decode else settings["swa_bounded_replay"],
         "quantization": "deepseek_v4_fp8",
         "engram_config": {"cpu_offload": True, "dp_shared_memory": True},
-        "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
-        "additional_config": {"multistream_overlap_shared_expert": True, "combine_quant_mode": 4},
+        "additional_config": additional_config,
         "disable_log_stats": True,
     }
-    if nextn := point.get("nextn", 5):
-        opts["speculative_config"] = {"method": "dspark", "num_speculative_tokens": nextn}
+    if not decode and settings["enforce_eager"]:
+        opts["enforce_eager"] = True
+    else:
+        opts["compilation_config"] = {"cudagraph_mode": "FULL_DECODE_ONLY"}
+    if settings["async_scheduling"] is not None:
+        opts["async_scheduling"] = settings["async_scheduling"]
+    if settings["sparse_indexer_topk_backend"]:
+        opts["sparse_indexer_topk_backend"] = settings["sparse_indexer_topk_backend"]
+
+    nextn = point["nextn"] if decode else settings["prefill_nextn"]
+    if nextn:
+        spec = {"method": "dspark", "num_speculative_tokens": nextn}
+        if not decode and settings["enforce_eager"]:
+            spec["enforce_eager"] = True
+        opts["speculative_config"] = spec
     return opts
 
 
@@ -400,15 +493,27 @@ def worker(rank, port, directory, args, point):
             == (DP, rank, 1, True),
             "Expected DP8 TP1 EP8",
         )
+        settings = resolve_engine_settings(args)
+        decode = "decode_num_requests" in point
+        expected_swa_replay = False if decode else settings["swa_bounded_replay"]
         require(
-            cfg.cache_config.enable_prefix_caching and not cfg.cache_config.swa_bounded_replay,
-            "Expected prefix caching and no SWA bounded replay",
+            cfg.cache_config.enable_prefix_caching
+            and cfg.cache_config.swa_bounded_replay == expected_swa_replay,
+            f"Expected prefix caching and swa_bounded_replay={expected_swa_replay}",
         )
         require(
             cfg.scheduler_config.max_num_batched_tokens == point["prefill_batch_size"],
             "Runtime changed the token budget",
         )
         require(hasattr(engine.engine_core, "engine_core"), "Need v0.34.0 InprocClient")
+        if not decode:
+            actual_replay = getattr(
+                engine.engine_core.engine_core.scheduler, "prefix_replay_tokens", 0
+            )
+            require(
+                actual_replay == point["prefix_replay_tokens"],
+                f"Expected prefix_replay_tokens={point['prefix_replay_tokens']}, got {actual_replay}",
+            )
         # TP1 can still use an MP executor under DP8. Query the worker, since
         # the scheduler process may have no NPU context of its own.
         (device,) = engine.collective_rpc(lambda worker: worker.device.index)
@@ -516,9 +621,11 @@ def combine(args, point, ranks):
         )
     # DeepInfer emits rank 0; save all ranks as diagnostics, not as extra tokens.
     win = {k: v for k, v in ranks[0].items() if k.startswith(mode + "_")}
+    settings = resolve_engine_settings(args)
     return {
         "engine": "vllm-ascend",
         "mode": mode,
+        "profile": settings["profile"],
         "model_name": args.model,
         "context_length": CONTEXT,
         "prime_prompt_tokens": PREFIX + 1,
@@ -528,9 +635,13 @@ def combine(args, point, ranks):
         "ep_size": DP,
         "tp_size": 1,
         "cp_size": 1,
-        "profile": False,
-        "yoco_clip": 0,
-        "swa_bounded_replay": False,
+        "profile_trace": False,
+        "yoco_clip": 0 if decode or not settings["swa_bounded_replay"] else SWA_REPLAY_TOKENS,
+        "swa_bounded_replay": False if decode else settings["swa_bounded_replay"],
+        "enforce_eager": False if decode else settings["enforce_eager"],
+        "enable_fused_mc2": settings["enable_fused_mc2"],
+        "force_eplb": settings["force_eplb"],
+        "sparse_indexer_topk_backend": settings["sparse_indexer_topk_backend"],
         "prefix_pattern": "shared_per_dp_distinct_suffix",
         "seed": args.seed,
         "tokens_per_s_by_rank": [r[DECODE_METRIC if decode else METRIC] for r in ranks],
@@ -648,6 +759,54 @@ def summary_row(result, ref):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--mode", choices=["prefill", "decode"], default="prefill")
+    cli.add_argument(
+        "--profile",
+        choices=["colocated", "prefill"],
+        default="colocated",
+        help="Engine preset: colocated (tutorial 5.1) or prefill (tutorial 5.2: SWA replay + eager + fused_mc2=3)",
+    )
+    cli.add_argument(
+        "--swa-bounded-replay",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override profile default for --swa-bounded-replay (prefill only)",
+    )
+    cli.add_argument(
+        "--enforce-eager",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override profile default for --enforce-eager (prefill only)",
+    )
+    cli.add_argument(
+        "--enable-fused-mc2",
+        type=int,
+        choices=(0, 1, 2, 3),
+        default=None,
+        help="Override additional_config.enable_fused_mc2 (prefill preset uses 3)",
+    )
+    cli.add_argument(
+        "--force-eplb",
+        action="store_true",
+        help="Enable additional_config.enable_force_eplb for balanced MoE routing (matches DeepInfer / PR #25663)",
+    )
+    cli.add_argument(
+        "--sparse-indexer-topk-backend",
+        default=None,
+        help="Optional indexer backend on main (e.g. deep_select with PR #25663)",
+    )
+    cli.add_argument(
+        "--async-scheduling",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicitly override vLLM async_scheduling",
+    )
+    cli.add_argument(
+        "--prefill-nextn",
+        type=int,
+        choices=(0, 1, 3, 5),
+        default=5,
+        help="Prefill DSpark width (default 5; pass 0 to disable speculation in prefill)",
+    )
     cli.add_argument("--model", default="/home/models/DeepSeek-V4.1-Flash")
     cli.add_argument("--mnbt", type=int, nargs="+", choices=POINTS)
     cli.add_argument("--decode-batches", type=int, nargs="+", choices=DECODE_BATCHES)
@@ -669,7 +828,10 @@ def main():
     cli.add_argument("--dry-run", action="store_true", help="Validate plan without loading vLLM")
     args = cli.parse_args()
     decode = args.mode == "decode"
+    settings = resolve_engine_settings(args)
     if decode:
+        if args.profile == "prefill" or args.swa_bounded_replay or args.enforce_eager:
+            cli.error("Decode mode requires --profile colocated without prefill-only overrides")
         budgets = args.mnbt or [32768]
         if len(budgets) != 1 or not 0 <= args.draft_acceptance <= 1:
             cli.error("Decode needs one fixed MNBT and acceptance in [0,1]")
@@ -680,7 +842,8 @@ def main():
         if args.decode_batches or args.nextn is not None:
             cli.error("Pass --mode decode to set decode batches or nextn")
         values = args.mnbt or POINTS
-        points = {n: plan(n) for n in values}
+        replay_tokens = SWA_REPLAY_TOKENS if settings["swa_bounded_replay"] else 0
+        points = {n: plan(n, replay_tokens=replay_tokens) for n in values}
     if (
         not 0 < args.gpu_memory_utilization <= 1
         or args.max_model_len < CONTEXT + max(p.get("max_tokens", 1) for p in points.values())
@@ -692,7 +855,13 @@ def main():
     ):
         cli.error("Check memory, model length, max sequences, timeout and duplicate sweep points")
     refs = load_references(args.deepinfer_results, args.mode, points)
-    print(f"DP{DP} TP1 EP{DP} | context={CONTEXT} hit={PREFIX} new={SUFFIX}")
+    print(
+        f"DP{DP} TP1 EP{DP} | profile={settings['profile']} "
+        f"swa_replay={False if decode else settings['swa_bounded_replay']} "
+        f"eager={False if decode else settings['enforce_eager']} "
+        f"fused_mc2={settings['enable_fused_mc2']} force_eplb={settings['force_eplb']} "
+        f"| context={CONTEXT} hit={PREFIX} new={SUFFIX}"
+    )
     if decode:
         print(
             f"Decode nextn={nextn}, assumed acceptance={args.draft_acceptance:.2%}, "
@@ -704,10 +873,12 @@ def main():
                 f"{p['prefill_batch_size']:5} {n:13} {max(n, args.max_num_seqs):10} {p['max_tokens']:14}"
             )
     else:
-        print("MNBT   requests/DP   full steps   window steps   window tokens/DP")
+        print("MNBT   requests/DP   sched/req   full steps   tail   window steps   net new tokens/DP")
         for n, p in points.items():
+            net_window = n * MEASURE * SUFFIX / p["scheduled_tokens_per_request"]
             print(
-                f"{n:5} {p['batch_num_requests']:13} {p['full_steps']:12} {MEASURE:14} {n * MEASURE:18}"
+                f"{n:5} {p['batch_num_requests']:13} {p['scheduled_tokens_per_request']:11} "
+                f"{p['full_steps']:12} {p['tail_tokens']:6} {MEASURE:14} {net_window:19.1f}"
             )
     if refs and points.keys() - refs.keys():
         warnings.warn(f"Missing DeepInfer points: {sorted(points.keys() - refs.keys())}")
