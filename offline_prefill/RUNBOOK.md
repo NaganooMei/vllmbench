@@ -40,6 +40,10 @@ python -u bench.py --mnbt 2048 8192 16384 32768
 python -u bench.py --mode decode --decode-batches 16 32 64 128 256
 ```
 
+首档先检查 8 个 rank 的日志。应看到 `Priming 126977`、`Prime completed`、`starts at 126976`、`local_hit=126976`、`external_hit=0` 和 `prefix_replay_tokens=0`。若起点为 126848，保留完整诊断行。先看 `local_hit` 是否已经偏小，再看调度器是否回退。此时每条请求还需计算 4224 个 token，不能作为 4096 的结果。
+
+若设备返回 507015，记录最后完成的阶段、最早报错的 rank、设备日志中的首个失败算子、stream ID、task ID 和前后文。核对镜像摘要、CANN、驱动及固件。v0.34.0rc1 的 [950DT 教程](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L150-L154) 使用 [HDK 25.6.RC3.1](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/mkdocs.yml#L185-L190)。同一镜像可以加载不同的宿主机驱动。比较两台机器时，先确认双方实际执行了相同的阶段。
+
 遇到失败时，单独跑剩余点。不要关闭脚本的 cache、抢占和调度校验。若两边无法同时支持 nextn=3，另建双方 nextn=0 的对照，DeepInfer 将 decode 命令中的 `3 0.75` 改为 `0 0`，vLLM 加 `--nextn 0 --draft-acceptance 0`。不同配置分表。
 
 ## 汇总与交付

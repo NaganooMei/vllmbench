@@ -23,8 +23,15 @@ class FakeEngine:
     def add_request(self, name, prompt, params):
         tokens = prompt["prompt_token_ids"]
         if name == "prime":
-            self.prefix = tokens
-        elif tokens[: bench.PREFIX] != self.prefix or len(tokens) != bench.CONTEXT:
+            if len(tokens) != bench.PREFIX + 1:
+                raise AssertionError("prime must end one token after the shared boundary")
+            self.prefix = tokens[:-1]
+            self.guard = tokens[-1]
+        elif (
+            tokens[: bench.PREFIX] != self.prefix
+            or len(tokens) != bench.CONTEXT
+            or tokens[bench.PREFIX] == self.guard
+        ):
             raise AssertionError("bad prompt")
         self.waiting[name] = 0
 
@@ -83,7 +90,7 @@ class PrefillTests(unittest.TestCase):
         self.assertEqual([p["full_steps"] for p in plans], [128, 64, 32, 31, 31])
 
     def test_prompts(self):
-        prefix, remaining = inputs(248)
+        prefix, remaining, guard = inputs(248)
         self.assertEqual(len(prefix), 126976)
         self.assertEqual(prefix, inputs()[0])
         self.assertNotEqual(prefix, inputs(seed=1)[0])
@@ -94,6 +101,18 @@ class PrefillTests(unittest.TestCase):
             self.assertGreater(min(suffix), 1)
             first.add(suffix[0])
         self.assertEqual(len(first), 248)
+        self.assertGreater(guard, 1)
+        self.assertNotIn(guard, first)
+
+    def test_diagnose_cache_miss_vs_replay(self):
+        for local, replay in [(126848, 0), (126976, 128)]:
+            stats = NS(num_local_cached_tokens=local, num_external_cached_tokens=0)
+            sched = NS(requests={"0": NS(prefill_stats=stats)}, prefix_replay_tokens=replay)
+            req = NS(req_id="0", num_computed_tokens=126848)
+            with self.assertRaisesRegex(
+                RuntimeError, f"starts at 126848.*local_hit={local}.*prefix_replay_tokens={replay}"
+            ):
+                bench.check_start(sched, req, first=False)
 
     def test_window_excludes_warmup_and_timestamp_anchor(self):
         steps = [(4096, i * 10) for i in range(54)]
@@ -246,7 +265,7 @@ class DecodeTests(unittest.TestCase):
             bench.run_decode(FakeDecodeEngine(5), p, None, None, *inputs(8))
         engine = FakeDecodeEngine()
         engine.hit = bench.PREFIX - 128
-        with self.assertRaisesRegex(RuntimeError, "Unexpected hit"):
+        with self.assertRaisesRegex(RuntimeError, "starts at 126848, expected 126976"):
             bench.run_decode(engine, p, None, None, *inputs(8))
 
     def test_reject_mixed_reference(self):

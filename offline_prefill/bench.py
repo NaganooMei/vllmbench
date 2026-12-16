@@ -85,18 +85,26 @@ def make_inputs(llm, seed, count):
     rng = random.Random(seed)
     prefix = rng.choices(vocab, k=PREFIX)
     first = rng.sample(vocab, count)
-    return prefix, ([token] + rng.choices(vocab, k=SUFFIX - 1) for token in first)
+    # Reserve one ordinary ID for priming without changing the seeded workload.
+    used = set(first)
+    guard = next(token for token in vocab if token not in used)
+    return prefix, ([token] + rng.choices(vocab, k=SUFFIX - 1) for token in first), guard
 
 
-def prepare_batch(engine, point, prime_params, params, prefix, suffixes):
-    engine.add_request("prime", {"type": "token", "prompt_token_ids": prefix}, prime_params)
+def prepare_batch(engine, point, prime_params, params, prefix, suffixes, guard):
+    # vLLM 0.34 sparse SWA retention saves the aligned tail at prompt_len - 1.
+    # Only the untimed prime gets a guard. The measured suffix still starts at PREFIX.
+    prime = {"type": "token", "prompt_token_ids": prefix + [guard]}
+    engine.add_request("prime", prime, prime_params)
     primed = 0
     while engine.has_unfinished_requests():
         primed += sum(out.finished for out in engine.step())
     require(primed == 1, "Prefix warm-up did not complete")
+    print(f"[{mp.current_process().name}] Prime completed, queuing requests", flush=True)
 
     pending = set()
     for i, suffix in enumerate(suffixes):
+        require(suffix[0] != guard, "Prime guard overlaps a measured suffix")
         name = str(i)
         engine.add_request(name, {"type": "token", "prompt_token_ids": prefix + suffix}, params)
         pending.add(name)
@@ -105,10 +113,32 @@ def prepare_batch(engine, point, prime_params, params, prefix, suffixes):
     return pending
 
 
-def run_batch(engine, point, params, prefix, suffixes):
+def check_start(scheduler, req, first):
+    """Report the raw hit separately from the post-replay scheduler offset."""
+    start = req.num_computed_tokens
+    if not first and start == PREFIX:
+        return
+    live = getattr(scheduler, "requests", {}).get(req.req_id)
+    stats = getattr(live, "prefill_stats", None)
+    coord = getattr(getattr(scheduler, "kv_cache_manager", None), "coordinator", None)
+    detail = (
+        f"[{mp.current_process().name}] {req.req_id} starts at {start}, expected {PREFIX}. "
+        f"local_hit={getattr(stats, 'num_local_cached_tokens', None)} "
+        f"external_hit={getattr(stats, 'num_external_cached_tokens', None)} "
+        f"prefix_replay_tokens={getattr(scheduler, 'prefix_replay_tokens', None)} "
+        f"replay_start={getattr(req, 'replay_start', None)} "
+        f"retention_interval={getattr(coord, 'retention_interval', None)} "
+        f"scheduler_block_size={getattr(coord, 'scheduler_block_size', None)} "
+        f"eagle_drop={getattr(scheduler, 'use_eagle_block_drop', None)}"
+    )
+    require(start == PREFIX, detail)
+    print(detail, flush=True)
+
+
+def run_batch(engine, point, params, prefix, suffixes, guard):
     """No HTTP, background queue or timed tokenization. Observe actual scheduling."""
     scheduler = engine.engine_core.engine_core.scheduler
-    pending = prepare_batch(engine, point, params, params, prefix, suffixes)
+    pending = prepare_batch(engine, point, params, params, prefix, suffixes, guard)
     # RequestOutput alone cannot distinguish the two 2K steps of a 4K suffix.
     # Observe the unmodified scheduler result on this instance only. Async
     # outputs may arrive later, so keep completion and submission separate.
@@ -124,11 +154,7 @@ def run_batch(engine, point, params, prefix, suffixes):
         batch = original(*args, **kwargs)
         require(not batch.preempted_req_ids, "Preemption makes this point invalid")
         for req in batch.scheduled_new_reqs:
-            require(
-                req.num_computed_tokens == PREFIX,
-                f"{req.req_id} starts at {req.num_computed_tokens}, expected {PREFIX}. "
-                "Check local prefix caching, SWA replay and KV capacity.",
-            )
+            check_start(scheduler, req, not started)
             require(req.req_id not in started, "Request was re-admitted")
             started.add(req.req_id)
         scheduled += batch.total_num_scheduled_tokens
@@ -223,8 +249,8 @@ def summarize_decode(point, samples):
     }
 
 
-def run_decode(engine, point, prime_params, params, prefix, suffixes):
-    ids = prepare_batch(engine, point, prime_params, params, prefix, suffixes)
+def run_decode(engine, point, prime_params, params, prefix, suffixes, guard):
+    ids = prepare_batch(engine, point, prime_params, params, prefix, suffixes, guard)
     pending = ids.copy()
     scheduler = engine.engine_core.engine_core.scheduler
     original = scheduler.schedule
@@ -238,7 +264,7 @@ def run_decode(engine, point, prime_params, params, prefix, suffixes):
         batch = original(*args, **kwargs)
         require(not batch.preempted_req_ids, "Preempted decode request, check KV capacity")
         for req in batch.scheduled_new_reqs:
-            require(req.num_computed_tokens == PREFIX, f"Unexpected hit {req.num_computed_tokens}")
+            check_start(scheduler, req, not started)
             require(req.req_id not in started, "Re-admission during decode")
             started.add(req.req_id)
         if steady:
@@ -397,7 +423,7 @@ def worker(rank, port, directory, args, point):
         )
         inputs = make_inputs(llm, args.seed + rank, point["batch_num_requests"])
         print(
-            f"[DP{rank}] Priming {PREFIX} tokens, then {point['batch_num_requests']} requests",
+            f"[DP{rank}] Priming {PREFIX + 1} tokens, then {point['batch_num_requests']} requests",
             flush=True,
         )
         if "decode_num_requests" in point:
@@ -495,6 +521,7 @@ def combine(args, point, ranks):
         "mode": mode,
         "model_name": args.model,
         "context_length": CONTEXT,
+        "prime_prompt_tokens": PREFIX + 1,
         "cached_tokens": PREFIX,
         "non_cached_tokens": SUFFIX,
         "dp_size": DP,

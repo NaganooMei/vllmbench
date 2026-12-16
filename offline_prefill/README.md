@@ -48,7 +48,11 @@ python -u offline_prefill/bench.py --mode decode --deepinfer-results /path/to/de
 
 ## Prefill 每个 DP 的实际工作量
 
-每个 rank 独立生成一段 126,976 token 的随机前缀，先用一个请求将它写入本地 KV 缓存。预热完成后，所有正式请求先入队，随后才开始调用 `engine.step()`。每条正式请求的总长为 131,072，后缀为 4,096 个随机 token，同一 DP 的各个后缀首 token 互不相同。这样即使之前的请求仍在缓存中，也不会额外命中后缀。只采样 1 个输出 token，不进行下一轮 Decode。
+每个 rank 独立生成一段 126,976 token 的随机前缀。Prefill 和 Decode 都先用前缀加一个额外的普通 token 预热本地 KV 缓存，预热输入共 126,977 个 token。这个额外 token 与所有正式后缀的首 token 都不同，只用于预热，不进入正式请求或计时窗口。
+
+vLLM 0.34.0 默认的 [稀疏缓存保留策略](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/cache.py#L285-L291) 只保留部分滑窗状态。DSpark 下，独立预热请求的 [保留边界](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/core/kv_cache_coordinator.py#L65-L86) 为输入长度减一，再 [向下对齐](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/core/single_type_kv_cache_manager.py#L1140-L1151)。按 128 对齐时，直接预热 126,976 会落到 126,848。多输入一个 token 才能保留 126,976 处的滑窗状态。这和调度器的 SWA bounded replay 是两个独立机制。
+
+预热完成后，所有正式请求先入队，随后才开始调用 `engine.step()`。每条正式请求的总长为 131,072，后缀为 4,096 个随机 token，同一 DP 的各个后缀首 token 互不相同。这样即使之前的请求仍在缓存中，也不会额外命中后缀。Prefill 模式只采样 1 个输出 token，不进行下一轮 Decode。
 
 | MNBT / DP | 每 DP 请求数 | 八卡总请求数 | 一个满步处理的工作 | 满步总数 | 计时窗口新增 token / DP |
 | ---: | ---: | ---: | --- | ---: | ---: |
