@@ -57,6 +57,12 @@ def resolve_engine_settings(args):
         topk_backend = "deep_select"
     if topk_backend == "auto":
         topk_backend = None
+    moe_backend = getattr(args, "moe_backend", None)
+    if moe_backend == "auto":
+        moe_backend = None
+    attention_backend = getattr(args, "attention_backend", None)
+    if attention_backend and attention_backend.lower() == "auto":
+        attention_backend = None
     return {
         "profile": profile,
         "swa_bounded_replay": bool(swa_replay),
@@ -64,6 +70,8 @@ def resolve_engine_settings(args):
         "enable_fused_mc2": fused_mc2,
         "force_eplb": bool(force_eplb),
         "sparse_indexer_topk_backend": topk_backend,
+        "moe_backend": moe_backend,
+        "attention_backend": attention_backend,
         "engram_storage": getattr(args, "engram_storage", "cpu"),
         "async_scheduling": getattr(args, "async_scheduling", None),
         "prefill_nextn": getattr(args, "prefill_nextn", 5),
@@ -460,6 +468,10 @@ def engine_options(args, point):
         opts["async_scheduling"] = settings["async_scheduling"]
     if settings["sparse_indexer_topk_backend"]:
         opts["sparse_indexer_topk_backend"] = settings["sparse_indexer_topk_backend"]
+    if settings["moe_backend"]:
+        opts["moe_backend"] = settings["moe_backend"]
+    if settings["attention_backend"]:
+        opts["attention_config"] = {"backend": settings["attention_backend"]}
 
     nextn = point["nextn"] if decode else settings["prefill_nextn"]
     if nextn:
@@ -576,12 +588,21 @@ def worker(rank, port, directory, args, point):
         # the scheduler process may have no NPU context of its own.
         (runtime_info,) = engine.collective_rpc(inspect_worker_runtime)
         device = runtime_info["device"]
+        kernel_cfg = getattr(cfg, "kernel_config", None)
+        attn_cfg = getattr(cfg, "attention_config", None)
+        effective_moe_backend = getattr(kernel_cfg, "moe_backend", None)
+        effective_topk_backend = getattr(kernel_cfg, "sparse_indexer_topk_backend", None)
+        raw_attn_backend = getattr(attn_cfg, "backend", None)
+        effective_attn_backend = getattr(raw_attn_backend, "name", raw_attn_backend)
         if rank == 0:
             print(
                 f"[DP0] runtime: device={device} "
                 f"async_scheduling={cfg.scheduler_config.async_scheduling} "
                 f"decoder_replay_enabled={runtime_info['decoder_replay_enabled']} "
-                f"decoder_replay_start={runtime_info['decoder_replay_start']}",
+                f"decoder_replay_start={runtime_info['decoder_replay_start']} "
+                f"moe_backend={effective_moe_backend} "
+                f"attention_backend={effective_attn_backend} "
+                f"topk_backend={effective_topk_backend}",
                 flush=True,
             )
         params = SamplingParams(
@@ -628,6 +649,9 @@ def worker(rank, port, directory, args, point):
             device=device,
             decoder_replay_enabled=runtime_info["decoder_replay_enabled"],
             decoder_replay_start=runtime_info["decoder_replay_start"],
+            effective_moe_backend=effective_moe_backend,
+            effective_attention_backend=effective_attn_backend,
+            effective_topk_backend=effective_topk_backend,
             block_size=cfg.cache_config.block_size,
         )
         (directory / f"rank{rank}.json").write_text(json.dumps(result, indent=2))
@@ -711,9 +735,14 @@ def combine(args, point, ranks):
         "enable_fused_mc2": settings["enable_fused_mc2"],
         "force_eplb": settings["force_eplb"],
         "sparse_indexer_topk_backend": settings["sparse_indexer_topk_backend"],
+        "moe_backend": settings["moe_backend"],
+        "attention_backend": settings["attention_backend"],
         "engram_storage": settings["engram_storage"],
         "decoder_replay_enabled": ranks[0].get("decoder_replay_enabled"),
         "decoder_replay_start": ranks[0].get("decoder_replay_start"),
+        "effective_moe_backend": ranks[0].get("effective_moe_backend"),
+        "effective_attention_backend": ranks[0].get("effective_attention_backend"),
+        "effective_topk_backend": ranks[0].get("effective_topk_backend"),
         "prefix_pattern": "shared_per_dp_distinct_suffix",
         "seed": args.seed,
         "tokens_per_s_by_rank": [r[DECODE_METRIC if decode else METRIC] for r in ranks],
@@ -871,6 +900,16 @@ def main():
         help="Optional indexer backend on main (e.g. deep_select or auto; prefill-max uses deep_select)",
     )
     cli.add_argument(
+        "--moe-backend",
+        default=None,
+        help="Optional MoE backend on main (e.g. deep_gemm_mega_moe, deep_gemm_mega_moe_opt, or auto)",
+    )
+    cli.add_argument(
+        "--attention-backend",
+        default=None,
+        help="Optional attention backend on main (e.g. FLASHMLA_MEGA_ATTN_DSV41 or auto)",
+    )
+    cli.add_argument(
         "--engram-storage",
         choices=["cpu", "hbm"],
         default="cpu",
@@ -947,6 +986,8 @@ def main():
         f"eager={False if decode else settings['enforce_eager']} "
         f"fused_mc2={settings['enable_fused_mc2']} force_eplb={settings['force_eplb']} "
         f"topk={settings['sparse_indexer_topk_backend'] or 'auto'} "
+        f"moe={settings['moe_backend'] or 'auto'} "
+        f"attn={settings['attention_backend'] or 'auto'} "
         f"engram={settings['engram_storage']} "
         f"| context={CONTEXT} hit={PREFIX} new={SUFFIX}"
     )

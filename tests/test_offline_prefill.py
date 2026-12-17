@@ -294,11 +294,30 @@ class PrefillTests(unittest.TestCase):
         self.assertEqual(pmax["additional_config"]["enable_fused_mc2"], 3)
 
         override_max = bench.engine_options(
-            NS(**{**vars(max_args), "force_eplb": False, "sparse_indexer_topk_backend": "auto"}),
+            NS(
+                **{
+                    **vars(max_args),
+                    "force_eplb": False,
+                    "sparse_indexer_topk_backend": "auto",
+                    "moe_backend": "deep_gemm_mega_moe",
+                    "attention_backend": "FLASHMLA_MEGA_ATTN_DSV41",
+                }
+            ),
             bench.plan(16384, replay_tokens=128),
         )
         self.assertNotIn("enable_force_eplb", override_max["additional_config"])
         self.assertNotIn("sparse_indexer_topk_backend", override_max)
+        self.assertEqual(override_max["moe_backend"], "deep_gemm_mega_moe")
+        self.assertEqual(
+            override_max["attention_config"], {"backend": "FLASHMLA_MEGA_ATTN_DSV41"}
+        )
+
+        auto_backends = bench.engine_options(
+            NS(**{**vars(max_args), "moe_backend": "auto", "attention_backend": "auto"}),
+            bench.plan(16384, replay_tokens=128),
+        )
+        self.assertNotIn("moe_backend", auto_backends)
+        self.assertNotIn("attention_config", auto_backends)
 
     def test_inspect_worker_runtime(self):
         active = NS(
