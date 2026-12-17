@@ -38,7 +38,8 @@ DECODE_METRIC = "decode_actual_tokens_per_s_per_npu"
 def resolve_engine_settings(args):
     """Resolve effective profile and explicit ablation overrides."""
     profile = getattr(args, "profile", "colocated")
-    prefill_profile = profile == "prefill"
+    prefill_profile = profile in ("prefill", "prefill-max")
+    prefill_max = profile == "prefill-max"
     swa_replay = getattr(args, "swa_bounded_replay", None)
     if swa_replay is None:
         swa_replay = prefill_profile
@@ -48,13 +49,22 @@ def resolve_engine_settings(args):
     fused_mc2 = getattr(args, "enable_fused_mc2", None)
     if fused_mc2 is None and prefill_profile:
         fused_mc2 = 3
+    force_eplb = getattr(args, "force_eplb", None)
+    if force_eplb is None:
+        force_eplb = prefill_max
+    topk_backend = getattr(args, "sparse_indexer_topk_backend", None)
+    if topk_backend is None and prefill_max:
+        topk_backend = "deep_select"
+    if topk_backend == "auto":
+        topk_backend = None
     return {
         "profile": profile,
-        "swa_bounded_replay": swa_replay,
-        "enforce_eager": enforce_eager,
+        "swa_bounded_replay": bool(swa_replay),
+        "enforce_eager": bool(enforce_eager),
         "enable_fused_mc2": fused_mc2,
-        "force_eplb": bool(getattr(args, "force_eplb", False)),
-        "sparse_indexer_topk_backend": getattr(args, "sparse_indexer_topk_backend", None),
+        "force_eplb": bool(force_eplb),
+        "sparse_indexer_topk_backend": topk_backend,
+        "engram_storage": getattr(args, "engram_storage", "cpu"),
         "async_scheduling": getattr(args, "async_scheduling", None),
         "prefill_nextn": getattr(args, "prefill_nextn", 5),
     }
@@ -399,7 +409,7 @@ def run_decode(engine, point, prime_params, params, prefix, suffixes, guard):
 def engine_options(args, point):
     settings = resolve_engine_settings(args)
     decode = "decode_num_requests" in point
-    if settings["profile"] == "prefill":
+    if settings["profile"] in ("prefill", "prefill-max"):
         additional_config = {
             "multistream_engram_overlap": False,
             "multistream_overlap_shared_expert": False,
@@ -417,6 +427,12 @@ def engine_options(args, point):
     if settings["force_eplb"]:
         additional_config["enable_force_eplb"] = True
 
+    engram_config = (
+        {"cpu_offload": False}
+        if settings["engram_storage"] == "hbm"
+        else {"cpu_offload": True, "dp_shared_memory": True}
+    )
+
     opts = {
         "model": args.model,
         "tokenizer_mode": "deepseek_v41",
@@ -432,7 +448,7 @@ def engine_options(args, point):
         "block_size": 128,
         "swa_bounded_replay": False if decode else settings["swa_bounded_replay"],
         "quantization": "deepseek_v4_fp8",
-        "engram_config": {"cpu_offload": True, "dp_shared_memory": True},
+        "engram_config": engram_config,
         "additional_config": additional_config,
         "disable_log_stats": True,
     }
@@ -454,6 +470,46 @@ def engine_options(args, point):
     return opts
 
 
+def inspect_worker_runtime(worker_obj):
+    """Query device index and whether DSV4.1 decoder bounded replay is active."""
+    device = worker_obj.device.index
+    runner = getattr(worker_obj, "model_runner", None)
+    root = getattr(runner, "model", None)
+    inner = getattr(root, "model", root)
+    replay_layers = getattr(root, "decoder_replay_layers", None)
+    if replay_layers is None:
+        replay_layers = getattr(inner, "decoder_replay_layers", None)
+    replay_start = getattr(inner, "decoder_replay_start", None)
+    if replay_layers is None and replay_start is None:
+        return {"device": device, "decoder_replay_enabled": None, "decoder_replay_start": None}
+    return {
+        "device": device,
+        "decoder_replay_enabled": replay_layers is not None,
+        "decoder_replay_start": replay_start if replay_layers is not None else None,
+    }
+
+
+def collect_installed_packages():
+    """Record installed versions of core and optional Ascend acceleration packages."""
+    from importlib.metadata import PackageNotFoundError
+
+    pkgs = {}
+    for pkg in (
+        "vllm",
+        "vllm-ascend",
+        "torch",
+        "torch-npu",
+        "triton-ascend",
+        "deep-select-ascend",
+        "deep-gemm-ascend",
+    ):
+        try:
+            pkgs[pkg] = version(pkg)
+        except PackageNotFoundError:
+            continue
+    return pkgs
+
+
 def worker(rank, port, directory, args, point):
     os.environ.update(
         VLLM_DP_RANK=str(rank),
@@ -466,6 +522,8 @@ def worker(rank, port, directory, args, point):
         OMP_NUM_THREADS=str(args.omp_num_threads),
     )
     for key, value in {
+        "VLLM_USE_FASTOKENS": "1",
+        "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
         "HCCL_OP_EXPANSION_MODE": "CCU_SCHED",
         "HCCL_BUFFSIZE": "1600",
         "HCCL_CONNECT_TIMEOUT": "1200",
@@ -505,7 +563,7 @@ def worker(rank, port, directory, args, point):
             cfg.scheduler_config.max_num_batched_tokens == point["prefill_batch_size"],
             "Runtime changed the token budget",
         )
-        require(hasattr(engine.engine_core, "engine_core"), "Need v0.34.0 InprocClient")
+        require(hasattr(engine.engine_core, "engine_core"), "Need v0.34+ InprocClient")
         if not decode:
             actual_replay = getattr(
                 engine.engine_core.engine_core.scheduler, "prefix_replay_tokens", 0
@@ -516,7 +574,16 @@ def worker(rank, port, directory, args, point):
             )
         # TP1 can still use an MP executor under DP8. Query the worker, since
         # the scheduler process may have no NPU context of its own.
-        (device,) = engine.collective_rpc(lambda worker: worker.device.index)
+        (runtime_info,) = engine.collective_rpc(inspect_worker_runtime)
+        device = runtime_info["device"]
+        if rank == 0:
+            print(
+                f"[DP0] runtime: device={device} "
+                f"async_scheduling={cfg.scheduler_config.async_scheduling} "
+                f"decoder_replay_enabled={runtime_info['decoder_replay_enabled']} "
+                f"decoder_replay_start={runtime_info['decoder_replay_start']}",
+                flush=True,
+            )
         params = SamplingParams(
             temperature=0.3,
             top_p=0.95,
@@ -559,6 +626,8 @@ def worker(rank, port, directory, args, point):
             rank=rank,
             async_scheduling=cfg.scheduler_config.async_scheduling,
             device=device,
+            decoder_replay_enabled=runtime_info["decoder_replay_enabled"],
+            decoder_replay_start=runtime_info["decoder_replay_start"],
             block_size=cfg.cache_config.block_size,
         )
         (directory / f"rank{rank}.json").write_text(json.dumps(result, indent=2))
@@ -642,6 +711,9 @@ def combine(args, point, ranks):
         "enable_fused_mc2": settings["enable_fused_mc2"],
         "force_eplb": settings["force_eplb"],
         "sparse_indexer_topk_backend": settings["sparse_indexer_topk_backend"],
+        "engram_storage": settings["engram_storage"],
+        "decoder_replay_enabled": ranks[0].get("decoder_replay_enabled"),
+        "decoder_replay_start": ranks[0].get("decoder_replay_start"),
         "prefix_pattern": "shared_per_dp_distinct_suffix",
         "seed": args.seed,
         "tokens_per_s_by_rank": [r[DECODE_METRIC if decode else METRIC] for r in ranks],
@@ -761,9 +833,12 @@ def main():
     cli.add_argument("--mode", choices=["prefill", "decode"], default="prefill")
     cli.add_argument(
         "--profile",
-        choices=["colocated", "prefill"],
+        choices=["colocated", "prefill", "prefill-max"],
         default="colocated",
-        help="Engine preset: colocated (tutorial 5.1) or prefill (tutorial 5.2: SWA replay + eager + fused_mc2=3)",
+        help=(
+            "Engine preset: colocated (tutorial 5.1), prefill (tutorial 5.2: SWA replay + eager + "
+            "fused_mc2=3), or prefill-max (prefill + force_eplb + deep_select for main/PR #25663)"
+        ),
     )
     cli.add_argument(
         "--swa-bounded-replay",
@@ -782,17 +857,24 @@ def main():
         type=int,
         choices=(0, 1, 2, 3),
         default=None,
-        help="Override additional_config.enable_fused_mc2 (prefill preset uses 3)",
+        help="Override additional_config.enable_fused_mc2 (prefill presets use 3)",
     )
     cli.add_argument(
         "--force-eplb",
-        action="store_true",
-        help="Enable additional_config.enable_force_eplb for balanced MoE routing (matches DeepInfer / PR #25663)",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override additional_config.enable_force_eplb (prefill-max enables it)",
     )
     cli.add_argument(
         "--sparse-indexer-topk-backend",
         default=None,
-        help="Optional indexer backend on main (e.g. deep_select with PR #25663)",
+        help="Optional indexer backend on main (e.g. deep_select or auto; prefill-max uses deep_select)",
+    )
+    cli.add_argument(
+        "--engram-storage",
+        choices=["cpu", "hbm"],
+        default="cpu",
+        help="Engram table placement: cpu (default offload) or hbm (matches DeepInfer NPU / PR #24606)",
     )
     cli.add_argument(
         "--async-scheduling",
@@ -830,7 +912,7 @@ def main():
     decode = args.mode == "decode"
     settings = resolve_engine_settings(args)
     if decode:
-        if args.profile == "prefill" or args.swa_bounded_replay or args.enforce_eager:
+        if args.profile in ("prefill", "prefill-max") or args.swa_bounded_replay or args.enforce_eager:
             cli.error("Decode mode requires --profile colocated without prefill-only overrides")
         budgets = args.mnbt or [32768]
         if len(budgets) != 1 or not 0 <= args.draft_acceptance <= 1:
@@ -844,11 +926,15 @@ def main():
         values = args.mnbt or POINTS
         replay_tokens = SWA_REPLAY_TOKENS if settings["swa_bounded_replay"] else 0
         points = {n: plan(n, replay_tokens=replay_tokens) for n in values}
+    min_prefill_seqs = 0
+    if not decode:
+        per_req = SUFFIX + (SWA_REPLAY_TOKENS if settings["swa_bounded_replay"] else 0)
+        min_prefill_seqs = math.ceil(max(values) / per_req) + int(settings["swa_bounded_replay"])
     if (
         not 0 < args.gpu_memory_utilization <= 1
         or args.max_model_len < CONTEXT + max(p.get("max_tokens", 1) for p in points.values())
         or args.max_num_seqs < 1
-        or (not decode and args.max_num_seqs < max(values) // SUFFIX)
+        or (not decode and args.max_num_seqs < min_prefill_seqs)
         or args.timeout <= 0
         or args.omp_num_threads <= 0
         or len(set(values)) != len(values)
@@ -860,6 +946,8 @@ def main():
         f"swa_replay={False if decode else settings['swa_bounded_replay']} "
         f"eager={False if decode else settings['enforce_eager']} "
         f"fused_mc2={settings['enable_fused_mc2']} force_eplb={settings['force_eplb']} "
+        f"topk={settings['sparse_indexer_topk_backend'] or 'auto'} "
+        f"engram={settings['engram_storage']} "
         f"| context={CONTEXT} hit={PREFIX} new={SUFFIX}"
     )
     if decode:
@@ -922,12 +1010,7 @@ def main():
     else:
         if not Path(args.model).is_dir():
             cli.error(f"Local model directory not found: {args.model}")
-        packages = {pkg: version(pkg) for pkg in ("vllm", "vllm-ascend", "torch", "torch-npu")}
-        for pkg, expected in (("vllm", "0.34.0"), ("vllm-ascend", "0.34.0rc1")):
-            if packages[pkg].split("+")[0] != expected:
-                warnings.warn(
-                    f"Expected {pkg} {expected}, found {packages[pkg]}. Verify the image tag."
-                )
+        packages = collect_installed_packages()
     root = args.out or Path("results") / datetime.now().strftime(f"{args.mode}-%Y%m%d-%H%M%S")
     root.mkdir(parents=True, exist_ok=False)
     config = {

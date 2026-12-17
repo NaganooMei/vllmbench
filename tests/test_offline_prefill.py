@@ -273,6 +273,55 @@ class PrefillTests(unittest.TestCase):
         no_spec = bench.engine_options(NS(**{**vars(prefill_args), "prefill_nextn": 0}), bench.plan(8192))
         self.assertNotIn("speculative_config", no_spec)
 
+        max_args = NS(
+            **{
+                **vars(base),
+                "profile": "prefill-max",
+                "force_eplb": None,
+                "sparse_indexer_topk_backend": None,
+                "engram_storage": "hbm",
+            }
+        )
+        pmax = bench.engine_options(max_args, bench.plan(16384, replay_tokens=128))
+        self.assertTrue(pmax["swa_bounded_replay"])
+        self.assertTrue(pmax["enforce_eager"])
+        self.assertEqual(pmax["sparse_indexer_topk_backend"], "deep_select")
+        self.assertEqual(pmax["engram_config"], {"cpu_offload": False})
+        self.assertTrue(pmax["additional_config"]["enable_force_eplb"])
+        self.assertEqual(pmax["additional_config"]["enable_fused_mc2"], 3)
+
+        override_max = bench.engine_options(
+            NS(**{**vars(max_args), "force_eplb": False, "sparse_indexer_topk_backend": "auto"}),
+            bench.plan(16384, replay_tokens=128),
+        )
+        self.assertNotIn("enable_force_eplb", override_max["additional_config"])
+        self.assertNotIn("sparse_indexer_topk_backend", override_max)
+
+    def test_inspect_worker_runtime(self):
+        active = NS(
+            device=NS(index=3),
+            model_runner=NS(
+                model=NS(model=NS(decoder_replay_layers=object(), decoder_replay_start=20))
+            ),
+        )
+        self.assertEqual(
+            bench.inspect_worker_runtime(active),
+            {"device": 3, "decoder_replay_enabled": True, "decoder_replay_start": 20},
+        )
+        disabled = NS(
+            device=NS(index=1),
+            model_runner=NS(model=NS(model=NS(decoder_replay_layers=None, decoder_replay_start=40))),
+        )
+        self.assertEqual(
+            bench.inspect_worker_runtime(disabled),
+            {"device": 1, "decoder_replay_enabled": False, "decoder_replay_start": None},
+        )
+        unknown = NS(device=NS(index=0))
+        self.assertEqual(
+            bench.inspect_worker_runtime(unknown),
+            {"device": 0, "decoder_replay_enabled": None, "decoder_replay_start": None},
+        )
+
 
 class FakeDecodeEngine(FakeEngine):
     """Mix admission and generation, then return one DELTA per active request."""
