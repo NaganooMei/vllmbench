@@ -428,7 +428,7 @@ def engine_options(args, point):
         additional_config["enable_force_eplb"] = True
 
     engram_config = (
-        {"cpu_offload": False}
+        {"cpu_offload": False, "dp_shared_memory": False, "embedding_across_dp": True}
         if settings["engram_storage"] == "hbm"
         else {"cpu_offload": True, "dp_shared_memory": True}
     )

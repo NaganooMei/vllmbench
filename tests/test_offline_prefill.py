@@ -286,7 +286,10 @@ class PrefillTests(unittest.TestCase):
         self.assertTrue(pmax["swa_bounded_replay"])
         self.assertTrue(pmax["enforce_eager"])
         self.assertEqual(pmax["sparse_indexer_topk_backend"], "deep_select")
-        self.assertEqual(pmax["engram_config"], {"cpu_offload": False})
+        self.assertEqual(
+            pmax["engram_config"],
+            {"cpu_offload": False, "dp_shared_memory": False, "embedding_across_dp": True},
+        )
         self.assertTrue(pmax["additional_config"]["enable_force_eplb"])
         self.assertEqual(pmax["additional_config"]["enable_fused_mc2"], 3)
 
