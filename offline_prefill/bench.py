@@ -463,7 +463,12 @@ def engine_options(args, point):
     if not decode and settings["enforce_eager"]:
         opts["enforce_eager"] = True
     else:
-        opts["compilation_config"] = {"cudagraph_mode": "FULL_DECODE_ONLY"}
+        comp_cfg = {"cudagraph_mode": "FULL_DECODE_ONLY"}
+        if decode:
+            decode_tokens = point["decode_num_requests"] * (point["nextn"] + 1)
+            if decode_tokens > 512:
+                comp_cfg["max_cudagraph_capture_size"] = decode_tokens
+        opts["compilation_config"] = comp_cfg
     if settings["async_scheduling"] is not None:
         opts["async_scheduling"] = settings["async_scheduling"]
     if settings["sparse_indexer_topk_backend"]:

@@ -319,6 +319,14 @@ class PrefillTests(unittest.TestCase):
         self.assertNotIn("moe_backend", auto_backends)
         self.assertNotIn("attention_config", auto_backends)
 
+        dec_128 = bench.engine_options(base, bench.decode_plan(128, 16384, 3, 0.75))
+        self.assertEqual(dec_128["compilation_config"], {"cudagraph_mode": "FULL_DECODE_ONLY"})
+        dec_256 = bench.engine_options(base, bench.decode_plan(256, 16384, 3, 0.75))
+        self.assertEqual(
+            dec_256["compilation_config"],
+            {"cudagraph_mode": "FULL_DECODE_ONLY", "max_cudagraph_capture_size": 1024},
+        )
+
     def test_inspect_worker_runtime(self):
         active = NS(
             device=NS(index=3),
